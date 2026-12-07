@@ -21,12 +21,13 @@ use core::future::poll_fn;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
 
-use defmt::{info, warn};
-use embassy_futures::select::{Either3, select3};
-use embassy_net::Stack;
-use embassy_net::tcp::{TcpListener, TcpSocket};
+use defmt::info;
+use embassy_futures::select::{Either, select};
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::{Duration, Instant};
+use embedded_io_async::{Read as _, Write as _};
+
+use crate::net::{Buffers, End, Tcp};
 
 /// The TCP port of the capture stream.
 pub const PORT: u16 = 19023;
@@ -103,61 +104,37 @@ pub fn passive(channel: u8) -> bool {
     PASSIVE.load(Ordering::Relaxed) & bit(channel) != 0
 }
 
-/// Serve the capture on [`PORT`], to one client at a time.
-pub async fn serve(stack: Stack<'_>, rx: &mut [u8], tx: &mut [u8]) {
-    let Ok(mut listener) = TcpListener::new(stack) else {
-        warn!("capture: no TCP listener left");
-        return;
-    };
-    if let Err(e) = listener.listen(PORT) {
-        warn!("capture: cannot listen: {}", e);
-        return;
-    }
-
-    loop {
-        let Ok(token) = listener.accept().await else {
-            return;
-        };
-        let Ok(mut socket) = TcpSocket::new(stack, &mut *rx, &mut *tx) else {
-            warn!("capture: no TCP socket left");
-            return;
-        };
-        socket.set_timeout(Some(Duration::from_secs(30)));
-        if socket.accept(token).await.is_err() {
-            continue;
-        }
+/// Serve the capture on [`PORT`], to one client at a time: a new one takes over.
+pub async fn serve<T: Tcp>(tcp: &T, rx: &mut [u8], tx: &mut [u8]) {
+    let timeout = Duration::from_secs(30);
+    tcp.serve("capture", PORT, timeout, true, Buffers { rx, tx }, async |socket, peer| {
+        // However the session ends: nobody watches, so stop recording, and let the firmware
+        // transmit again
+        let _unsubscribe = Unsubscribe;
 
         let mut subscription = [0; 8];
         let mut received = 0;
-        let mut taken_over = false;
+        let mut chunk = [0; 32 * RECORD_LEN];
         loop {
-            let event = select3(
-                poll_fn(|cx| {
-                    with_records(|records| {
-                        if records.len > 0 {
-                            Poll::Ready(())
-                        } else {
-                            WAKER.register(cx.waker());
-                            Poll::Pending
-                        }
-                    })
-                }),
-                // Subscriptions; the end of the connection
-                socket.read(&mut subscription[received..]),
-                listener.wait_accept_ready(),
-            )
-            .await;
-
-            match event {
-                Either3::First(()) => {
-                    let sent = socket
-                        .write_with(|buf| (with_records(|records| records.pop(buf)), ()))
-                        .await;
-                    if sent.is_err() {
-                        break;
+            let ready = poll_fn(|cx| {
+                with_records(|records| {
+                    if records.len > 0 {
+                        Poll::Ready(())
+                    } else {
+                        WAKER.register(cx.waker());
+                        Poll::Pending
+                    }
+                })
+            });
+            // Subscriptions; the end of the connection
+            match select(ready, socket.read(&mut subscription[received..])).await {
+                Either::First(()) => {
+                    let len = with_records(|records| records.pop(&mut chunk));
+                    if socket.write_all(&chunk[..len]).await.is_err() {
+                        return (End::Abort, true);
                     }
                 }
-                Either3::Second(Ok(n)) if n > 0 => {
+                Either::Second(Ok(n)) if n > 0 => {
                     received += n;
                     if received == subscription.len() {
                         received = 0;
@@ -166,35 +143,29 @@ pub async fn serve(stack: Stack<'_>, rx: &mut [u8], tx: &mut [u8]) {
                         let passive = u32::from_le_bytes([p0, p1, p2, p3]) & channels;
                         info!(
                             "capture: {} watches channels {=u32:#x} (passive {=u32:#x})",
-                            socket.remote_addr(),
-                            channels,
-                            passive
+                            peer, channels, passive
                         );
                         SUBSCRIBED.store(channels, Ordering::Relaxed);
                         PASSIVE.store(passive, Ordering::Relaxed);
                     }
                 }
                 // Closed, or failed
-                Either3::Second(_) => break,
-                Either3::Third(()) => {
-                    taken_over = true;
-                    break;
-                }
+                Either::Second(_) => return (End::Abort, true),
             }
         }
+    })
+    .await
+}
 
-        // Nobody watches: stop recording, and let the firmware transmit again
+/// Ends the subscription of a client when dropped.
+struct Unsubscribe;
+
+impl Drop for Unsubscribe {
+    fn drop(&mut self) {
         SUBSCRIBED.store(0, Ordering::Relaxed);
         PASSIVE.store(0, Ordering::Relaxed);
         with_records(Records::clear);
         info!("capture: client gone");
-
-        if taken_over {
-            socket.close();
-        } else {
-            socket.abort();
-        }
-        let _ = socket.flush().await;
     }
 }
 

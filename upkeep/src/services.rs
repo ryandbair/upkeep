@@ -1,18 +1,16 @@
 //! What the device serves next to Matter, on its own TCP ports: the log ([`logger::serve`]),
 //! firmware updates ([`Updater::serve`]) and the bus capture ([`capture::serve`]). They run as
-//! the user task of the Matter stack, on its `embassy-net` stack, which is the native stack of
-//! rs-matter-embassy's Wi-Fi and Ethernet.
+//! the user task of the Matter stack, on its native network stack: `embassy-net` (Wi-Fi,
+//! Ethernet), or OpenThread (Thread, with the `openthread` feature).
 
 use core::future::pending;
 
 use defmt::info;
-use embassy_boot::AlignedBuffer;
 use embassy_futures::join::join4;
-use embassy_net::iface::Iface;
-use embassy_net::wire::HardwareAddress;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
-use embedded_storage_async::nor_flash::NorFlash;
+use embassy_net::iface::Iface;
+use embassy_net::wire::HardwareAddress;
 use rs_matter_embassy::enet::EnetStackId;
 use rs_matter_embassy::matter::dm::clusters::gen_diag::NetifDiag;
 use rs_matter_embassy::matter::dm::networks::NetChangeNotif;
@@ -20,16 +18,18 @@ use rs_matter_embassy::matter::error::Error;
 use rs_matter_embassy::stack::UserTask;
 use rs_matter_embassy::stack::net::{NativeTask, NetStack};
 
-use crate::update::{self, Updater};
+use crate::net::{Enet, Tcp};
+use crate::update::{self, Chunk, Slots, Updater};
 use crate::{capture, logger};
 
 /// The socket buffers, kept out of the futures (which live in the bump arena of the stack).
+/// OpenThread has its own.
 struct Buffers {
     log_rx: [u8; 64],
     log_tx: [u8; 2048],
     update_rx: [u8; update::CHUNK],
     update_tx: [u8; 64],
-    chunk: AlignedBuffer<{ update::CHUNK }>,
+    chunk: Chunk,
     capture_rx: [u8; 64],
     capture_tx: [u8; 1536],
 }
@@ -40,69 +40,72 @@ static BUFFERS: Mutex<CriticalSectionRawMutex, Buffers> = Mutex::new(Buffers {
     log_tx: [0; 2048],
     update_rx: [0; update::CHUNK],
     update_tx: [0; 64],
-    chunk: AlignedBuffer([0; update::CHUNK]),
+    chunk: Chunk([0; update::CHUNK]),
     capture_rx: [0; 64],
     capture_tx: [0; 1536],
 });
 
 /// The user task of the Matter stack (its `RunOptions`), serving the log, updates and the
 /// capture.
-pub struct Services<F: NorFlash + 'static> {
-    pub updater: &'static Updater<F>,
+pub struct Services<S: Slots + 'static> {
+    pub updater: &'static Updater<S>,
 }
 
-impl<F: NorFlash> UserTask for Services<F> {
-    async fn run<S, N>(&mut self, net_stack: S, _netif: N) -> Result<(), Error>
+impl<S: Slots> UserTask for Services<S> {
+    async fn run<N, I>(&mut self, net_stack: N, _netif: I) -> Result<(), Error>
     where
-        S: NetStack,
-        N: NetifDiag + NetChangeNotif,
+        N: NetStack,
+        I: NetifDiag + NetChangeNotif,
     {
-        net_stack
-            .run_native(Native {
-                updater: self.updater,
-            })
-            .await;
-        // Not an `embassy-net` stack (Thread): nothing to serve on
+        let updater = self.updater;
+        if net_stack.run_native(EnetServices { updater }).await.is_none() {
+            #[cfg(feature = "openthread")]
+            net_stack.run_native(ot::OtServices { updater }).await;
+        }
+        // Nothing to serve on (no stack this crate knows), or the servers stopped for lack of
+        // sockets: Matter keeps running
         pending().await
     }
 }
 
-struct Native<F: NorFlash + 'static> {
-    updater: &'static Updater<F>,
+/// Serve everything on `tcp`, next to `announce`.
+async fn serve<T: Tcp, S: Slots>(tcp: &T, updater: &Updater<S>, announce: impl Future) {
+    let mut buffers = BUFFERS.lock().await;
+    let Buffers {
+        log_rx,
+        log_tx,
+        update_rx,
+        update_tx,
+        chunk,
+        capture_rx,
+        capture_tx,
+    } = &mut *buffers;
+
+    join4(
+        announce,
+        logger::serve(tcp, log_rx, log_tx),
+        updater.serve(tcp, update_rx, update_tx, chunk),
+        capture::serve(tcp, capture_rx, capture_tx),
+    )
+    .await;
 }
 
-impl<'a, F: NorFlash> NativeTask<'a> for Native<F> {
+struct EnetServices<S: Slots + 'static> {
+    updater: &'static Updater<S>,
+}
+
+impl<'a, S: Slots> NativeTask<'a> for EnetServices<S> {
     type StackId = EnetStackId;
     type Output = ();
 
     async fn run(self, iface: Iface<'a>) {
-        let mut buffers = BUFFERS.lock().await;
-        let Buffers {
-            log_rx,
-            log_tx,
-            update_rx,
-            update_tx,
-            chunk,
-            capture_rx,
-            capture_tx,
-        } = &mut *buffers;
-        let stack = iface.stack();
-
-        join4(
-            announce(iface, self.updater),
-            logger::serve(stack, log_rx, log_tx),
-            self.updater.serve(stack, update_rx, update_tx, chunk),
-            capture::serve(stack, capture_rx, capture_tx),
-        )
-        .await;
-        // The servers only stop if the stack lacks sockets; Matter keeps running
-        pending().await
+        serve(&Enet(iface.stack()), self.updater, announce(iface, self.updater)).await
     }
 }
 
 /// Log where the device can be reached whenever it gets on the network, and confirm a firmware
 /// on trial, which got there.
-async fn announce<F: NorFlash>(iface: Iface<'_>, updater: &Updater<F>) {
+async fn announce<S: Slots>(iface: Iface<'_>, updater: &Updater<S>) {
     // The mDNS responder of rs-matter-stack names the host after the MAC of the interface as it
     // keeps it: 8 bytes, a 6-byte MAC padded with zeroes
     let mut mac = [0; 8];
@@ -113,24 +116,28 @@ async fn announce<F: NorFlash>(iface: Iface<'_>, updater: &Updater<F>) {
     }
     let mut hostname = [0; 16];
     hex(&mac, &mut hostname);
-    let hostname = core::str::from_utf8(&hostname).unwrap_or("?");
 
     loop {
         iface.wait_config_v4_up().await;
         for addr in iface.ip_addrs() {
             info!("On the network: {}", addr.cidr);
         }
-        info!(
-            "Host name {=str}.local; log on TCP {}, updates on TCP {}, capture on TCP {}",
-            hostname,
-            logger::PORT,
-            update::PORT,
-            capture::PORT
-        );
+        log_ports(&hostname);
         updater.confirm().await;
 
         iface.wait_config_v4_down().await;
     }
+}
+
+/// Log the host name (`hostname`, in hex) and the ports of the services.
+fn log_ports(hostname: &[u8; 16]) {
+    info!(
+        "Host name {=str}.local; log on TCP {}, updates on TCP {}, capture on TCP {}",
+        core::str::from_utf8(hostname).unwrap_or("?"),
+        logger::PORT,
+        update::PORT,
+        capture::PORT
+    );
 }
 
 /// `bytes` in upper-case hex, as the Matter mDNS responder names the host.
@@ -139,5 +146,67 @@ fn hex(bytes: &[u8], out: &mut [u8]) {
     for (byte, [hi, lo]) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
         *hi = DIGITS[(byte >> 4) as usize];
         *lo = DIGITS[(byte & 0xf) as usize];
+    }
+}
+
+#[cfg(feature = "openthread")]
+mod ot {
+    use core::net::Ipv6Addr;
+
+    use defmt::info;
+    use rs_matter_embassy::ot::OtStackId;
+    use rs_matter_embassy::ot::openthread::OpenThread;
+    use rs_matter_embassy::stack::net::NativeTask;
+
+    use super::{hex, log_ports, serve};
+    use crate::net::Ot;
+    use crate::update::{Slots, Updater};
+
+    pub(super) struct OtServices<S: Slots + 'static> {
+        pub(super) updater: &'static Updater<S>,
+    }
+
+    impl<'a, S: Slots> NativeTask<'a> for OtServices<S> {
+        type StackId = OtStackId;
+        type Output = ();
+
+        async fn run(self, ot: OpenThread<'a>) {
+            serve(&Ot(ot.clone()), self.updater, announce(ot, self.updater)).await
+        }
+    }
+
+    /// Log where the device can be reached whenever it joins the Thread network, and confirm a
+    /// firmware on trial, which got there.
+    async fn announce<S: Slots>(ot: OpenThread<'_>, updater: &Updater<S>) {
+        // The SRP host name that rs-matter registers, which the border router publishes in
+        // mDNS: the extended address
+        let mut hostname = [0; 16];
+        hex(&ot.ext_address().to_be_bytes(), &mut hostname);
+
+        let mut attached = false;
+        loop {
+            if ot.device_role().is_connected() != attached {
+                attached = !attached;
+                if attached {
+                    let mut addrs = [Ipv6Addr::UNSPECIFIED; 6];
+                    let mut count = 0;
+                    let _ = ot.ipv6_addrs(|addr| {
+                        if let Some((addr, _)) = addr
+                            && count < addrs.len()
+                        {
+                            addrs[count] = addr;
+                            count += 1;
+                        }
+                        Ok(())
+                    });
+                    for addr in &addrs[..count] {
+                        info!("On the Thread network: {}", addr);
+                    }
+                    log_ports(&hostname);
+                    updater.confirm().await;
+                }
+            }
+            ot.wait_changed().await;
+        }
     }
 }

@@ -1,14 +1,16 @@
-//! Crashes: a panic or a hard fault restarts the device, after keeping a description of it in RAM
+//! Crashes: a panic or a fault restarts the device, after keeping a description of it in RAM
 //! that survives the restart, for the next boot to log. With a debug probe attached, a panic
 //! stops at a breakpoint instead, for the probe to show.
 //!
 //! With a watchdog (the firmware's), the device never stays hung or halted, and the log (also
 //! over the network) says why it restarted.
 //!
-//! The record lives at `__upkeep_crash`, which the linker script must define: the address of
-//! 256 bytes of RAM at the same place in every firmware (an update that crashes is reported by
-//! the one it rolls back to), that nothing else uses, the bootloader included: e.g. the Pico 2
-//! W's `layout.x`.
+//! Where the record lives depends on the platform:
+//! - `cortex-m`: at `__upkeep_crash`, which the linker script must define: the address of 256
+//!   bytes of RAM at the same place in every firmware (an update that crashes is reported by the
+//!   one it rolls back to), that nothing else uses, the bootloader included: e.g. the Pico 2 W's
+//!   `layout.x`.
+//! - `esp`: in RTC fast memory, which restarts keep (see `esp::crash_record`).
 
 use core::cell::RefCell;
 use core::fmt::{self, Write as _};
@@ -18,7 +20,7 @@ use defmt::{info, warn};
 
 /// What the previous run left; survives a restart (not a power cycle).
 #[repr(C)]
-struct Record {
+pub(crate) struct Record {
     magic: u32,
     len: u32,
     text: [u8; TEXT_SIZE],
@@ -28,11 +30,18 @@ const TEXT_SIZE: usize = 248;
 const MAGIC: u32 = 0xC4A5_11ED;
 
 /// The record. Only touched at boot, before anything else runs, and on the way to a restart.
+#[cfg(feature = "cortex-m")]
 fn record_ptr() -> *mut Record {
     unsafe extern "C" {
         static mut __upkeep_crash: Record;
     }
     &raw mut __upkeep_crash
+}
+
+/// The record. Only touched at boot, before anything else runs, and on the way to a restart.
+#[cfg(feature = "esp")]
+fn record_ptr() -> *mut Record {
+    crate::esp::crash_record().cast()
 }
 
 /// What this boot knows, for [`log_status`].
@@ -94,7 +103,6 @@ pub fn log_status() {
 }
 
 /// Keep `args` for the next boot, unless something is kept already.
-#[cfg_attr(not(feature = "cortex-m"), allow(dead_code))]
 fn record(args: fmt::Arguments) {
     // SAFETY: only called on the way to a restart, with interrupts disabled
     let record = unsafe { &mut *record_ptr() };
@@ -171,6 +179,42 @@ mod handlers {
             frame.pc(),
             frame.lr()
         ));
+        crate::restart()
+    }
+}
+
+/// Faults are panics too: esp-hal's exception handler (its `exception-handler` feature) panics
+/// with the cause and the registers.
+#[cfg(feature = "esp")]
+mod handlers {
+    use core::panic::PanicInfo;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use defmt::error;
+
+    use super::record;
+
+    static PANICKING: AtomicBool = AtomicBool::new(false);
+
+    #[panic_handler]
+    fn panic(info: &PanicInfo) -> ! {
+        // Interrupts off for good: nothing else runs on the way to the restart
+        // SAFETY: never released
+        let _ = unsafe { critical_section::acquire() };
+
+        // A panic while panicking (in the logger, say): just restart
+        if !PANICKING.swap(true, Ordering::Relaxed) {
+            record(format_args!("{}", info));
+            if !crate::logger::in_logger() {
+                error!("{}", defmt::Display2Format(info));
+            }
+        }
+
+        if esp_hal::debugger::debugger_connected() {
+            // Stop here, for the probe to show where
+            // SAFETY: a breakpoint, which the debugger takes
+            unsafe { core::arch::asm!("ebreak") }
+        }
         crate::restart()
     }
 }

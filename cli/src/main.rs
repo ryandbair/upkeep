@@ -3,17 +3,20 @@
 //!
 //! - `keygen`: make the key pair that firmware updates are signed with. The firmware builds the
 //!   public key in; the private key stays here.
-//! - `provision`: give a device its own Matter pairing code, over the debug probe, and save its
-//!   QR code.
-//! - `update`: sign a firmware build, and send it to the device, which swaps it in.
+//! - `provision`: give a device its own Matter pairing code, and save its QR code: over a debug
+//!   probe with probe-rs for the Pico 2 W, over its USB serial with espflash for the ESP32-C6.
+//! - `update`: sign a firmware build, and send it to the device, which swaps it in. For the
+//!   ESP32-C6, espflash makes the image.
 //! - `log`: stream the log of the device, decoded with the firmware build that runs on it.
 //! - `capture`: watch the device's buses.
 //!
-//! The wire formats are those of the `upkeep` crate.
+//! The machine of a firmware build's ELF tells the devices apart: ARM is the Pico 2 W, RISC-V the
+//! ESP32-C6. The wire formats are those of the `upkeep` crate.
 
 mod pairing;
 mod provision;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -43,6 +46,15 @@ const FLASH_BASE: u64 = 0x1000_0000;
 /// The ELF of the firmware: `--elf`, or this variable.
 const ELF_ENV: &str = "UPKEEP_ELF";
 
+/// The device a firmware build is for.
+#[derive(Clone, Copy)]
+enum Device {
+    /// The Raspberry Pi Pico 2 W (ARM).
+    Pico,
+    /// The ESP32-C6 (RISC-V).
+    Esp32c6,
+}
+
 #[derive(Parser)]
 #[command(name = "upkeep", about, version)]
 struct Cli {
@@ -58,11 +70,15 @@ enum Command {
         #[arg(long, env = "UPKEEP_KEYS", default_value = "keys")]
         keys: PathBuf,
     },
-    /// Give the device its own Matter pairing code, over the debug probe: a random passcode and
-    /// discriminator; the device gets the passcode's verifier (in its FACTORY partition), and
-    /// the QR code is saved here. Once per device, after the first install.
+    /// Give the device its own Matter pairing code: a random passcode and discriminator; the
+    /// device gets the passcode's verifier (in its FACTORY partition), and the QR code is saved
+    /// here. Once per device, after the first install, with the firmware running.
+    ///
+    /// The Pico 2 W is reached through a debug probe, with probe-rs; the ESP32-C6 over its USB
+    /// serial, with espflash (`ESPFLASH_PORT` chooses the port). Either restarts afterwards.
     Provision {
-        /// The firmware build (ELF), for where the FACTORY partition is
+        /// The firmware build (ELF): which device it is, and for the Pico 2 W, where its FACTORY
+        /// partition is (the ESP32-C6's partition table says)
         #[arg(long, env = ELF_ENV)]
         elf: PathBuf,
         /// Where to save the QR code (SVG) [default: pairing-<manual pairing code>.svg]
@@ -74,14 +90,15 @@ enum Command {
         /// The product ID the firmware introduces itself with
         #[arg(long, default_value = "0x8001", value_parser = parse_u16)]
         pid: u16,
-        /// The chip, as probe-rs names it
+        /// The chip, as probe-rs names it (the Pico 2 W only)
         #[arg(long, default_value = "RP235x")]
         chip: String,
         /// Give a device that has its pairing code a new one (the old QR code stops working)
         #[arg(long)]
         force: bool,
     },
-    /// Sign a firmware build and send it to the device
+    /// Sign a firmware build and send it to the device (for the ESP32-C6, espflash makes the
+    /// image)
     Update {
         /// The device: IP address, or host name (`<MAC>.local`, from its log)
         host: String,
@@ -129,14 +146,22 @@ fn main() -> Result<()> {
             pid,
             chip,
             force,
-        } => provision::provision(provision::Options {
-            address: symbol(&fs::read(&elf)?, "__factory_start")?,
-            chip,
-            vid,
-            pid,
-            qr,
-            force,
-        }),
+        } => {
+            let elf = fs::read(&elf).with_context(|| format!("reading {}", elf.display()))?;
+            provision::provision(provision::Options {
+                access: match device(&elf)? {
+                    Device::Pico => provision::Access::Probe {
+                        address: symbol(&elf, "__factory_start")?,
+                        chip,
+                    },
+                    Device::Esp32c6 => provision::Access::Serial,
+                },
+                vid,
+                pid,
+                qr,
+                force,
+            })
+        }
         Command::Update { host, elf, keys } => update(&host, &elf, &keys),
         Command::Log { host, elf } => log(&host, &elf),
         Command::Capture {
@@ -152,6 +177,18 @@ fn parse_u16(text: &str) -> Result<u16> {
         Some(hex) => u16::from_str_radix(hex, 16)?,
         None => text.parse()?,
     })
+}
+
+/// The device that `elf` is a build for, by its machine.
+fn device(elf: &[u8]) -> Result<Device> {
+    let file = ElfFile32::<Endianness>::parse(elf).context("not an ELF file")?;
+    match file.elf_header().e_machine(file.endian()) {
+        elf::EM_ARM => Ok(Device::Pico),
+        elf::EM_RISCV => Ok(Device::Esp32c6),
+        machine => bail!(
+            "an ELF for machine {machine}: neither the Pico 2 W (ARM) nor the ESP32-C6 (RISC-V)"
+        ),
+    }
 }
 
 /// The address of `name`, a partition symbol of `layout.x` (an offset in flash) in `elf`.
@@ -210,9 +247,13 @@ fn write_private(path: &Path, seed: &[u8; 32]) -> Result<()> {
     Ok(fs::write(path, seed)?)
 }
 
-fn update(host: &str, elf: &Path, keys: &Path) -> Result<()> {
-    let elf = fs::read(elf).with_context(|| format!("reading {}", elf.display()))?;
-    let image = image(&elf)?;
+fn update(host: &str, elf_path: &Path, keys: &Path) -> Result<()> {
+    let elf = fs::read(elf_path).with_context(|| format!("reading {}", elf_path.display()))?;
+    let target = device(&elf)?;
+    let image = match target {
+        Device::Pico => image(&elf)?,
+        Device::Esp32c6 => esp_image(elf_path)?,
+    };
 
     let key_path = keys.join("update.key");
     let seed: [u8; 32] = fs::read(&key_path)
@@ -252,12 +293,54 @@ fn update(host: &str, elf: &Path, keys: &Path) -> Result<()> {
         bail!("the device refused the update: {reply}");
     }
 
-    println!(
-        "Done. The device restarts, its bootloader swaps the new firmware in (about a minute), \
-         and the new firmware confirms itself once it is back on the network; if it does not, \
-         the bootloader rolls back. `upkeep log {host}` shows it."
+    match target {
+        Device::Pico => println!(
+            "Done. The device restarts, its bootloader swaps the new firmware in (about a minute), \
+             and the new firmware confirms itself once it is back on the network; if it does not, \
+             the bootloader rolls back. `upkeep log {host}` shows it."
+        ),
+        Device::Esp32c6 => println!(
+            "Done. The device restarts into the new firmware, in its other OTA slot, which \
+             confirms itself once it is back on the network; if it does not, the device goes back \
+             to the previous one. `upkeep log {host}` shows it."
+        ),
+    }
+    Ok(())
+}
+
+/// The ESP-IDF app image of `elf`, an ESP32-C6 build, as `espflash save-image` makes it: what an
+/// OTA slot holds.
+fn esp_image(elf: &Path) -> Result<Vec<u8>> {
+    let path = temp_path("image");
+    let result = espflash(&[
+        OsStr::new("save-image"),
+        OsStr::new("--chip"),
+        OsStr::new("esp32c6"),
+        elf.as_os_str(),
+        path.as_os_str(),
+    ])
+    .and_then(|()| fs::read(&path).context("espflash made no image"));
+    fs::remove_file(&path).ok();
+    result
+}
+
+/// Run espflash, the tool for the ESP32-C6, with `args`.
+fn espflash(args: &[&OsStr]) -> Result<()> {
+    let status = std::process::Command::new("espflash")
+        .args(args)
+        .status()
+        .context("cannot run espflash (`cargo install espflash --locked` installs it)")?;
+    ensure!(
+        status.success(),
+        "espflash {} failed",
+        args[0].to_string_lossy()
     );
     Ok(())
+}
+
+/// A file of this run in the temporary directory, for the tools that take files.
+fn temp_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("upkeep-{name}-{}.bin", std::process::id()))
 }
 
 /// The image of the ACTIVE partition that `elf` loads: its loadable segments, at their load

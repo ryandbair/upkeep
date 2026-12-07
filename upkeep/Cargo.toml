@@ -2,17 +2,24 @@
 name = "upkeep"
 version = "0.1.0"
 edition = "2024"
-description = "Upkeep of Embassy + rs-matter devices over the network: the log, signed firmware updates (embassy-boot), crash reports, factory reset"
+description = "Upkeep of Embassy + rs-matter devices over the network: the log, signed firmware updates (embassy-boot or ESP-IDF OTA), crash reports, factory reset"
 license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
-default = ["cortex-m"]
 ## The panic and hard fault handlers, and restarts, of Cortex-M chips (RP2350)
 cortex-m = ["dep:cortex-m", "dep:cortex-m-rt"]
+## The ESP32 chips, with esp-hal (the firmware picks the chip, on esp-hal and
+## esp-bootloader-esp-idf): restarts, panics and faults, the flash and its partition table, and
+## updates into the OTA slots of the ESP-IDF bootloader
+esp = ["dep:esp-hal", "dep:esp-bootloader-esp-idf"]
+## Updates swapped in by an embassy-boot bootloader
+embassy-boot = ["dep:embassy-boot"]
+## Serve over Thread too: OpenThread's TCP
+openthread = ["rs-matter-embassy/openthread", "rs-matter-embassy/openthread-tcp"]
 
 [dependencies]
-defmt = "1"
+defmt = { version = "1", features = ["ip_in_core"] }
 rtt-target = "0.6"
 critical-section = "1.2"
 
@@ -27,14 +34,18 @@ embedded-storage-async = "0.4"
 # 2 listeners by default
 xarxa = { version = "0.15", default-features = false, features = ["tcp-listener-count-4"] }
 
-# Updates: embassy-boot's updater, and the check of their signature (Ed25519 over SHA-512). From
-# the embassy repository, as the rest of embassy in the firmware that uses this.
-embassy-boot = { workspace = true, features = ["defmt"] }
+# The check of updates' signature (Ed25519 over SHA-512). From the embassy repository, as the
+# rest of embassy in the firmware that uses this.
 embassy-crypto = { workspace = true, features = ["defmt"] }
 embassy-crypto-rustcrypto = { workspace = true, features = ["embassy-crypto-sha512", "embassy-crypto-ed25519"] }
+# embassy-boot's updater, with the `embassy-boot` feature
+embassy-boot = { workspace = true, features = ["defmt"], optional = true }
 
 # The services run as the user task of the Matter stack; the firmware picks the platform features
 rs-matter-embassy = { workspace = true, features = ["embassy-net", "defmt"] }
 
 cortex-m = { version = "0.7.7", optional = true }
 cortex-m-rt = { version = "0.7", optional = true }
+
+esp-hal = { version = "~1.2", features = ["unstable", "defmt", "exception-handler"], optional = true }
+esp-bootloader-esp-idf = { version = "0.6", features = ["defmt"], optional = true }

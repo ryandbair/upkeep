@@ -1,5 +1,5 @@
 //! The log: `defmt` frames go to RTT, for a debug probe, and into a ring buffer, which a TCP
-//! client on [`PORT`] streams (`fujictl log`).
+//! client on [`PORT`] streams (`upkeep log`).
 //!
 //! The ring buffer keeps the latest [`RING_SIZE`] bytes of frames, dropping the oldest whole
 //! frames to make room, so a client that connects late still gets the recent history (the boot,
@@ -11,13 +11,14 @@ use core::future::poll_fn;
 use core::task::Poll;
 
 use critical_section::RestoreState;
-use defmt::{info, warn};
-use embassy_futures::select::{Either3, select3};
-use embassy_net::Stack;
-use embassy_net::tcp::{TcpListener, TcpSocket};
+use defmt::info;
+use embassy_futures::select::{Either, select};
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::Duration;
+use embedded_io_async::{Read as _, Write as _};
 use rtt_target::{ChannelMode, UpChannel, rtt_init};
+
+use crate::net::{Buffers, End, Tcp};
 
 /// The TCP port of the log stream: that of `defmt-print tcp`, which can read it as well.
 pub const PORT: u16 = 19021;
@@ -45,83 +46,42 @@ pub fn init() {
     });
 }
 
-/// Serve the log on [`PORT`], to one client at a time.
-pub async fn serve(stack: Stack<'_>, rx: &mut [u8], tx: &mut [u8]) {
-    let Ok(mut listener) = TcpListener::new(stack) else {
-        warn!("log: no TCP listener left");
-        return;
-    };
-    if let Err(e) = listener.listen(PORT) {
-        warn!("log: cannot listen: {}", e);
-        return;
-    }
-
-    loop {
-        let Ok(token) = listener.accept().await else {
-            return;
-        };
-        let Ok(mut socket) = TcpSocket::new(stack, &mut *rx, &mut *tx) else {
-            warn!("log: no TCP socket left");
-            return;
-        };
-        // A client that is gone without a word shows when a write times out, or when another
-        // client comes
-        socket.set_timeout(Some(Duration::from_secs(30)));
-        if socket.accept(token).await.is_err() {
-            continue;
-        }
-
+/// Serve the log on [`PORT`], to one client at a time: a new one takes over.
+pub async fn serve<T: Tcp>(tcp: &T, rx: &mut [u8], tx: &mut [u8]) {
+    // A client that is gone without a word shows when sending stalls, or when another client
+    // comes
+    let timeout = Duration::from_secs(30);
+    tcp.serve("log", PORT, timeout, true, Buffers { rx, tx }, async |socket, peer| {
         with_ring(Ring::align);
-        info!("log: client {} connected", socket.remote_addr());
+        info!("log: client {} connected", peer);
         crate::crash::log_status();
 
-        // Whether a newer client took over: the current one is told so with a clean close
-        let mut taken_over = false;
+        let mut chunk = [0; 512];
         loop {
             // Wait for something to send, or for the client to go
             let mut byte = [0];
-            let event = select3(
-                poll_fn(|cx| {
-                    with_ring(|ring| {
-                        if ring.len() > 0 {
-                            Poll::Ready(())
-                        } else {
-                            WAKER.register(cx.waker());
-                            Poll::Pending
-                        }
-                    })
-                }),
-                // Clients send nothing: this is the client closing the connection
-                socket.read(&mut byte),
-                // The newest client gets the log
-                listener.wait_accept_ready(),
-            )
-            .await;
-            match event {
-                Either3::First(()) => {}
-                Either3::Second(_) => break,
-                Either3::Third(()) => {
-                    taken_over = true;
-                    break;
-                }
+            let ready = poll_fn(|cx| {
+                with_ring(|ring| {
+                    if ring.len() > 0 {
+                        Poll::Ready(())
+                    } else {
+                        WAKER.register(cx.waker());
+                        Poll::Pending
+                    }
+                })
+            });
+            // Clients send nothing: this is the client closing the connection
+            if let Either::Second(_) = select(ready, socket.read(&mut byte)).await {
+                return (End::Abort, true);
             }
 
-            // Move it straight to the socket's buffer
-            let sent = socket
-                .write_with(|buf| (with_ring(|ring| ring.pop(buf)), ()))
-                .await;
-            if sent.is_err() {
-                break;
+            let len = with_ring(|ring| ring.pop(&mut chunk));
+            if socket.write_all(&chunk[..len]).await.is_err() {
+                return (End::Abort, true);
             }
         }
-
-        if taken_over {
-            socket.close();
-        } else {
-            socket.abort();
-        }
-        let _ = socket.flush().await;
-    }
+    })
+    .await
 }
 
 fn with_ring<R>(f: impl FnOnce(&mut Ring) -> R) -> R {
