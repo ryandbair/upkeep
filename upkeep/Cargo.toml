@@ -1,0 +1,40 @@
+[package]
+name = "upkeep"
+version = "0.1.0"
+edition = "2024"
+description = "Upkeep of Embassy + rs-matter devices over the network: the log, signed firmware updates (embassy-boot), crash reports, factory reset"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["cortex-m"]
+## The panic and hard fault handlers, and restarts, of Cortex-M chips (RP2350)
+cortex-m = ["dep:cortex-m", "dep:cortex-m-rt"]
+
+[dependencies]
+defmt = "1"
+rtt-target = "0.6"
+critical-section = "1.2"
+
+embassy-futures = "0.1.2"
+embassy-net = { version = "0.9.1", features = ["defmt", "tcp-listener"] }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab", features = ["defmt"] }
+embassy-time = { version = "0.5", default-features = false }
+embassy-embedded-hal = "0.6"
+embedded-io-async = "0.7"
+embedded-storage-async = "0.4"
+# The log, updates and capture listen on 3 TCP ports, and xarxa (under embassy-net) has room for
+# 2 listeners by default
+xarxa = { version = "0.15", default-features = false, features = ["tcp-listener-count-4"] }
+
+# Updates: embassy-boot's updater, and the check of their signature (Ed25519 over SHA-512). From
+# the embassy repository, as the rest of embassy in the firmware that uses this.
+embassy-boot = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab", features = ["defmt"] }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab", features = ["defmt"] }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab", features = ["embassy-crypto-sha512", "embassy-crypto-ed25519"] }
+
+# The services run as the user task of the Matter stack; the firmware picks the platform features
+rs-matter-embassy = { git = "https://github.com/sysgrok/rs-matter-embassy", rev = "1c7dee99c97d5f7ca7f9306058be280cfd69376a", default-features = false, features = ["embassy-net", "defmt"] }
+
+cortex-m = { version = "0.7.7", optional = true }
+cortex-m-rt = { version = "0.7", optional = true }
