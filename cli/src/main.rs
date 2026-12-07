@@ -44,7 +44,7 @@ const FLASH_BASE: u64 = 0x1000_0000;
 const ELF_ENV: &str = "UPKEEP_ELF";
 
 #[derive(Parser)]
-#[command(about, version)]
+#[command(name = "upkeep", about, version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
