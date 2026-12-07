@@ -8,6 +8,8 @@
 //! - [`capture`]: a spy on the buses the firmware drives, streamed live (`upkeep capture`).
 //! - [`commissioning`]: the device's own pairing code (its verifier), provisioned once
 //!   (`upkeep provision`).
+//! - [`diagnostics`]: what controllers show of the node: boot reason, reboot count, operational
+//!   hours, a current Wi-Fi RSSI.
 //! - [`services`]: the user task of the Matter stack that serves the log, the updates and the
 //!   capture.
 //!
@@ -22,6 +24,7 @@ use embassy_crypto_rustcrypto as _;
 pub mod capture;
 pub mod commissioning;
 pub mod crash;
+pub mod diagnostics;
 pub mod factory_reset;
 pub mod logger;
 pub mod services;

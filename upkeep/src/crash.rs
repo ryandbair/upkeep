@@ -74,6 +74,11 @@ pub fn init(banner: &'static str, restart: Option<&'static str>) {
     log_status();
 }
 
+/// Whether the previous run crashed (a panic or a hard fault).
+pub fn crashed() -> bool {
+    critical_section::with(|cs| STATUS.borrow_ref(cs).crash.is_some())
+}
+
 /// Log the firmware, and why the previous run ended.
 pub fn log_status() {
     let status = critical_section::with(|cs| *STATUS.borrow_ref(cs));
