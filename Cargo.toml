@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = ["wire", "upkeep", "cli"]
+# What builds for the host: `cargo build` and `cargo test` here. `upkeep` is for the chips: a
+# firmware builds it with its platform features (see the README to check it alone).
+default-members = ["wire", "cli"]
+# Copied into firmware repositories, and built there
+exclude = ["templates"]
+
+[workspace.dependencies]
+upkeep-wire = { path = "wire" }
+
+# Embassy, at one revision for the whole tree (see the patches below): the crates that are not
+# on crates.io at it. A firmware's bootloader (embassy-boot-rp, in the templates) must be at the
+# same revision, to agree with `upkeep` on embassy-boot's update state.
+embassy-boot = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+# That of the embassy repository, as embassy-embedded-hal's flash partitions (patched below) use
+# it; rs-matter keeps the crates.io one, which it is written for
+embassy-sync = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+
+# The Matter stack for Embassy: BLE commissioning (trouble), Wi-Fi over the CYW43439, embassy-net.
+# Not on crates.io yet (only a placeholder is), hence the pinned git revision. Its users pick the
+# features.
+rs-matter-embassy = { git = "https://github.com/sysgrok/rs-matter-embassy", rev = "1c7dee99c97d5f7ca7f9306058be280cfd69376a", default-features = false }
+
+[patch.crates-io]
+# A firmware using upkeep must have the same patches in its own workspace (Cargo only applies
+# those of the workspace being built): copy this section, and the revisions above, as they are,
+# with patches at the same revisions for what the firmware uses besides (`embassy-executor` and
+# `embassy-time-queue-utils` at the embassy revision, `esp-rtos` at the esp-hal one).
+# Mirrors the patch set of rs-matter-embassy's RP examples at its pinned revision: rs-matter
+# `main` (for `NetStack::run_native`), pinned here, and embassy `main`, whose embassy-net runs on
+# `xarxa`, at the revision above.
+rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "90e078a2bd1c4c9293e95248ae1bd6ad0afd3985" }
+embassy-net = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+embassy-net-driver-channel = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+embassy-time = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+embassy-hal-internal = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+embassy-rp = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+cyw43 = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+cyw43-pio = { git = "https://github.com/embassy-rs/embassy", rev = "6cf84e895f3c70e87dd34df708f8e3fc51c7c5ab" }
+
+# The ESP32-C6 firmware: esp-hal `main` at a pinned commit, for an `esp-radio` that builds Wi-Fi
+# and 802.15.4 into one firmware (esp-rs/esp-hal#6990), one of them running at a time; and
+# openthread `main` at the commit that pins the same esp-hal, with TCP for the application
+# (esp-rs/openthread#133), which `rs-matter-embassy`'s ESP examples use at its pinned revision.
+esp-hal = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-radio = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-alloc = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-radio-rtos-driver = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-metadata-generated = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-phy = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-sync = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-rom-sys = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-hal-procmacros = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+esp-riscv-rt = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+xtensa-lx-rt = { git = "https://github.com/esp-rs/esp-hal", rev = "b09d2c9d4749772da81b290f2fc3a3ee03002fe2" }
+openthread = { git = "https://github.com/esp-rs/openthread", rev = "e17b0a9c6f83d194d140cd31a6ef22a36417fb49" }
+openthread-sys = { git = "https://github.com/esp-rs/openthread", rev = "e17b0a9c6f83d194d140cd31a6ef22a36417fb49" }
+openthread-driver = { git = "https://github.com/esp-rs/openthread", rev = "e17b0a9c6f83d194d140cd31a6ef22a36417fb49" }
+openthread-driver-esp = { git = "https://github.com/esp-rs/openthread", rev = "e17b0a9c6f83d194d140cd31a6ef22a36417fb49" }

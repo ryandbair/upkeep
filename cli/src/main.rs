@@ -4,21 +4,22 @@
 //! - `keygen`: make the key pair that firmware updates are signed with. The firmware builds the
 //!   public key in; the private key stays here.
 //! - `provision`: give a device its own Matter pairing code, and save its QR code: over a debug
-//!   probe with probe-rs for the Pico 2 W, over its USB serial with espflash for the ESP32-C6.
-//! - `update`: sign a firmware build, and send it to the device, which swaps it in. For the
-//!   ESP32-C6, espflash makes the image.
+//!   probe with probe-rs, or over the USB serial with espflash, as its board wants.
+//! - `update`: sign a firmware build, and send it to the device, which swaps it in.
 //! - `log`: stream the log of the device, decoded with the firmware build that runs on it.
 //! - `capture`: watch the device's buses.
 //!
-//! The machine of a firmware build's ELF tells the devices apart: ARM is the Pico 2 W, RISC-V the
-//! ESP32-C6. The wire formats are those of the `upkeep` crate.
+//! A firmware build says what it is (its board, its Matter product) with its descriptor, which
+//! the tool reads from the ELF; the device sends it too when a client connects, with the version
+//! of its protocols. The wire formats are those of `upkeep-wire`; the boards, `boards`.
 
+mod boards;
+mod firmware;
 mod pairing;
 mod provision;
 
-use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -28,32 +29,17 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use defmt_decoder::{DecodeError, Locations, Table};
 use ed25519_dalek::{Signer, SigningKey};
-use object::read::elf::{ElfFile32, FileHeader, ProgramHeader};
-use object::{Endianness, Object, ObjectSymbol, elf};
 use sha2::{Digest, Sha512};
 use socket2::{SockRef, TcpKeepalive};
+use upkeep_wire::capture::{self, CanId, Event, Subscription};
+use upkeep_wire::device::{self, Descriptor};
+use upkeep_wire::{log as log_wire, update as update_wire};
 
-const LOG_PORT: u16 = 19021;
-const UPDATE_PORT: u16 = 19022;
-const CAPTURE_PORT: u16 = 19023;
-/// Bytes of a capture record: time (µs, u64), channel (u8), kind (u8), data (u16).
-const CAPTURE_RECORD: usize = 12;
-const UPDATE_MAGIC: &[u8; 4] = b"FJU1";
-
-/// Where the flash is mapped: the linker symbols of the partitions are offsets from here.
-const FLASH_BASE: u64 = 0x1000_0000;
+use crate::boards::Scheme;
+use crate::firmware::Firmware;
 
 /// The ELF of the firmware: `--elf`, or this variable.
 const ELF_ENV: &str = "UPKEEP_ELF";
-
-/// The device a firmware build is for.
-#[derive(Clone, Copy)]
-enum Device {
-    /// The Raspberry Pi Pico 2 W (ARM).
-    Pico,
-    /// The ESP32-C6 (RISC-V).
-    Esp32c6,
-}
 
 #[derive(Parser)]
 #[command(name = "upkeep", about, version)]
@@ -74,31 +60,23 @@ enum Command {
     /// device gets the passcode's verifier (in its FACTORY partition), and the QR code is saved
     /// here. Once per device, after the first install, with the firmware running.
     ///
-    /// The Pico 2 W is reached through a debug probe, with probe-rs; the ESP32-C6 over its USB
-    /// serial, with espflash (`ESPFLASH_PORT` chooses the port). Either restarts afterwards.
+    /// The device is reached as its board wants: through a debug probe with probe-rs (RP2350), or
+    /// over its USB serial with espflash (ESP32 chips; `ESPFLASH_PORT` chooses the port). It
+    /// restarts afterwards. The QR code has the vendor and product IDs of the firmware.
     Provision {
-        /// The firmware build (ELF): which device it is, and for the Pico 2 W, where its FACTORY
-        /// partition is (the ESP32-C6's partition table says)
+        /// The firmware build (ELF): which board it is, where its FACTORY partition is, and its
+        /// vendor and product IDs
         #[arg(long, env = ELF_ENV)]
         elf: PathBuf,
         /// Where to save the QR code (SVG) [default: pairing-<manual pairing code>.svg]
         #[arg(long)]
         qr: Option<PathBuf>,
-        /// The vendor ID the firmware introduces itself with
-        #[arg(long, default_value = "0xFFF1", value_parser = parse_u16)]
-        vid: u16,
-        /// The product ID the firmware introduces itself with
-        #[arg(long, default_value = "0x8001", value_parser = parse_u16)]
-        pid: u16,
-        /// The chip, as probe-rs names it (the Pico 2 W only)
-        #[arg(long, default_value = "RP235x")]
-        chip: String,
         /// Give a device that has its pairing code a new one (the old QR code stops working)
         #[arg(long)]
         force: bool,
     },
-    /// Sign a firmware build and send it to the device (for the ESP32-C6, espflash makes the
-    /// image)
+    /// Sign a firmware build and send it to the device. It must be a build for the same board
+    /// and product (vendor and product IDs) as the firmware the device runs.
     Update {
         /// The device: IP address, or host name (`<MAC>.local`, from its log)
         host: String,
@@ -108,6 +86,10 @@ enum Command {
         /// Where `update.key` is
         #[arg(long, env = "UPKEEP_KEYS", default_value = "keys")]
         keys: PathBuf,
+        /// Send a build of another product (vendor and product IDs) than the device runs: when
+        /// the product changes its IDs
+        #[arg(long)]
+        force: bool,
     },
     /// Stream the log of the device; reconnects across restarts (Ctrl-C to stop)
     Log {
@@ -117,12 +99,15 @@ enum Command {
         #[arg(long, env = ELF_ENV)]
         elf: PathBuf,
     },
-    /// Watch the traffic of the device's buses, live: one line per character, idle gap, or error,
-    /// below any framing; reconnects across restarts (Ctrl-C to stop)
+    /// Watch the traffic of the device's buses, live, one line per event, below any framing;
+    /// reconnects across restarts (Ctrl-C to stop)
     ///
-    /// Lines: the time (s since boot), the channel, and the event: `gap`, `rx XX`, `tx XX`
-    /// (queued for sending), `framing XXX` and `parity XXX` (the raw bits of a bad character),
-    /// `lost N` (records the device dropped). Save them for offline analysis by redirecting.
+    /// Lines: the time (s since boot), the channel, and the event. Serial buses: `gap`, `rx XX`,
+    /// `tx XX` (queued for sending), `framing XXX` and `parity XXX` (the raw bits of a bad
+    /// character). CAN buses: `can-rx ID [N] XX …` and `can-tx …` (ID in hex: 3 digits standard,
+    /// 8 extended; `remote` for a remote frame), `can-error XXXXXXXX` (the controller's code).
+    /// Also `lost N` (records the device dropped). Save them for offline analysis by
+    /// redirecting.
     Capture {
         /// The device: IP address, or host name (`<MAC>.local`, from its log)
         host: String,
@@ -139,30 +124,17 @@ enum Command {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Keygen { keys } => keygen(&keys),
-        Command::Provision {
-            elf,
+        Command::Provision { elf, qr, force } => provision::provision(provision::Options {
+            firmware: Firmware::read(&elf)?,
             qr,
-            vid,
-            pid,
-            chip,
             force,
-        } => {
-            let elf = fs::read(&elf).with_context(|| format!("reading {}", elf.display()))?;
-            provision::provision(provision::Options {
-                access: match device(&elf)? {
-                    Device::Pico => provision::Access::Probe {
-                        address: symbol(&elf, "__factory_start")?,
-                        chip,
-                    },
-                    Device::Esp32c6 => provision::Access::Serial,
-                },
-                vid,
-                pid,
-                qr,
-                force,
-            })
-        }
-        Command::Update { host, elf, keys } => update(&host, &elf, &keys),
+        }),
+        Command::Update {
+            host,
+            elf,
+            keys,
+            force,
+        } => update(&host, &Firmware::read(&elf)?, &keys, force),
         Command::Log { host, elf } => log(&host, &elf),
         Command::Capture {
             host,
@@ -170,34 +142,6 @@ fn main() -> Result<()> {
             passive,
         } => capture(&host, &channels, passive),
     }
-}
-
-fn parse_u16(text: &str) -> Result<u16> {
-    Ok(match text.strip_prefix("0x").or(text.strip_prefix("0X")) {
-        Some(hex) => u16::from_str_radix(hex, 16)?,
-        None => text.parse()?,
-    })
-}
-
-/// The device that `elf` is a build for, by its machine.
-fn device(elf: &[u8]) -> Result<Device> {
-    let file = ElfFile32::<Endianness>::parse(elf).context("not an ELF file")?;
-    match file.elf_header().e_machine(file.endian()) {
-        elf::EM_ARM => Ok(Device::Pico),
-        elf::EM_RISCV => Ok(Device::Esp32c6),
-        machine => bail!(
-            "an ELF for machine {machine}: neither the Pico 2 W (ARM) nor the ESP32-C6 (RISC-V)"
-        ),
-    }
-}
-
-/// The address of `name`, a partition symbol of `layout.x` (an offset in flash) in `elf`.
-fn symbol(elf: &[u8], name: &str) -> Result<u64> {
-    let file = ElfFile32::<Endianness>::parse(elf).context("not an ELF file")?;
-    file.symbols()
-        .find(|symbol| symbol.name() == Ok(name))
-        .map(|symbol| FLASH_BASE + symbol.address())
-        .with_context(|| format!("no {name} in the ELF: not a build of a firmware using upkeep"))
 }
 
 fn keygen(keys: &Path) -> Result<()> {
@@ -247,32 +191,48 @@ fn write_private(path: &Path, seed: &[u8; 32]) -> Result<()> {
     Ok(fs::write(path, seed)?)
 }
 
-fn update(host: &str, elf_path: &Path, keys: &Path) -> Result<()> {
-    let elf = fs::read(elf_path).with_context(|| format!("reading {}", elf_path.display()))?;
-    let target = device(&elf)?;
-    let image = match target {
-        Device::Pico => image(&elf)?,
-        Device::Esp32c6 => esp_image(elf_path)?,
-    };
-
+fn update(host: &str, firmware: &Firmware, keys: &Path, force: bool) -> Result<()> {
     let key_path = keys.join("update.key");
     let seed: [u8; 32] = fs::read(&key_path)
         .with_context(|| format!("reading {}", key_path.display()))?
         .try_into()
         .map_err(|_| anyhow::anyhow!("{} is not a key", key_path.display()))?;
-    let key = SigningKey::from_bytes(&seed);
+
+    let (mut device, running) =
+        connect_service(host, update_wire::PORT).map_err(Unreachable::into_error)?;
+    let build = firmware.descriptor;
+    ensure!(
+        running.board == build.board,
+        "{host} is a {}, and {} a build for the {}",
+        firmware::board(&running)?.name,
+        firmware.path.display(),
+        firmware.spec.name
+    );
+    ensure!(
+        force || (running.vid, running.pid) == (build.vid, build.pid),
+        "{host} runs product {:04x}:{:04x}, and {} is a build of product {:04x}:{:04x}; \
+         --force sends it anyway",
+        running.vid,
+        running.pid,
+        firmware.path.display(),
+        build.vid,
+        build.pid
+    );
+
+    let image = firmware.image()?;
     let digest = Sha512::digest(&image);
-    let signature = key.sign(&digest);
+    let signature = SigningKey::from_bytes(&seed).sign(&digest);
     println!(
         "Image: {} KiB, SHA-512 {}…",
         image.len().div_ceil(1024),
         hex(&digest[..8])
     );
 
-    let mut device = connect(host, UPDATE_PORT)?;
-    device.write_all(UPDATE_MAGIC)?;
-    device.write_all(&(image.len() as u32).to_le_bytes())?;
-    device.write_all(&signature.to_bytes())?;
+    let header = update_wire::Header {
+        len: image.len().try_into().context("the image is too large")?,
+        signature: signature.to_bytes(),
+    };
+    device.write_all(&header.encode())?;
     for (i, chunk) in image.chunks(4096).enumerate() {
         device.write_all(chunk)?;
         let sent = (i * 4096 + chunk.len()) * 100 / image.len();
@@ -293,88 +253,19 @@ fn update(host: &str, elf_path: &Path, keys: &Path) -> Result<()> {
         bail!("the device refused the update: {reply}");
     }
 
-    match target {
-        Device::Pico => println!(
+    match firmware.spec.scheme {
+        Scheme::EmbassyBoot { .. } => println!(
             "Done. The device restarts, its bootloader swaps the new firmware in (about a minute), \
              and the new firmware confirms itself once it is back on the network; if it does not, \
              the bootloader rolls back. `upkeep log {host}` shows it."
         ),
-        Device::Esp32c6 => println!(
+        Scheme::EspIdf { .. } => println!(
             "Done. The device restarts into the new firmware, in its other OTA slot, which \
              confirms itself once it is back on the network; if it does not, the device goes back \
              to the previous one. `upkeep log {host}` shows it."
         ),
     }
     Ok(())
-}
-
-/// The ESP-IDF app image of `elf`, an ESP32-C6 build, as `espflash save-image` makes it: what an
-/// OTA slot holds.
-fn esp_image(elf: &Path) -> Result<Vec<u8>> {
-    let path = temp_path("image");
-    let result = espflash(&[
-        OsStr::new("save-image"),
-        OsStr::new("--chip"),
-        OsStr::new("esp32c6"),
-        elf.as_os_str(),
-        path.as_os_str(),
-    ])
-    .and_then(|()| fs::read(&path).context("espflash made no image"));
-    fs::remove_file(&path).ok();
-    result
-}
-
-/// Run espflash, the tool for the ESP32-C6, with `args`.
-fn espflash(args: &[&OsStr]) -> Result<()> {
-    let status = std::process::Command::new("espflash")
-        .args(args)
-        .status()
-        .context("cannot run espflash (`cargo install espflash --locked` installs it)")?;
-    ensure!(
-        status.success(),
-        "espflash {} failed",
-        args[0].to_string_lossy()
-    );
-    Ok(())
-}
-
-/// A file of this run in the temporary directory, for the tools that take files.
-fn temp_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("upkeep-{name}-{}.bin", std::process::id()))
-}
-
-/// The image of the ACTIVE partition that `elf` loads: its loadable segments, at their load
-/// addresses, from the start of the partition.
-fn image(elf: &[u8]) -> Result<Vec<u8>> {
-    let file = ElfFile32::<Endianness>::parse(elf).context("not an ELF file")?;
-    let start = symbol(elf, "__bootloader_active_start")?;
-    let end = symbol(elf, "__bootloader_active_end")?;
-
-    let endian = file.endian();
-    let mut image = Vec::new();
-    for segment in file.elf_header().program_headers(endian, elf)? {
-        if segment.p_type(endian) != elf::PT_LOAD || segment.p_filesz(endian) == 0 {
-            continue;
-        }
-        let address = u64::from(segment.p_paddr(endian));
-        let data = segment
-            .data(endian, elf)
-            .map_err(|()| anyhow::anyhow!("bad segment"))?;
-        ensure!(
-            address >= start && address + data.len() as u64 <= end,
-            "a segment at {address:#x} is outside the ACTIVE partition ({start:#x}..{end:#x})"
-        );
-
-        let offset = (address - start) as usize;
-        if image.len() < offset + data.len() {
-            // Gaps read as erased flash
-            image.resize(offset + data.len(), 0xff);
-        }
-        image[offset..offset + data.len()].copy_from_slice(data);
-    }
-    ensure!(!image.is_empty(), "nothing to load in the ELF");
-
-    Ok(image)
 }
 
 fn log(host: &str, elf: &Path) -> Result<()> {
@@ -384,7 +275,7 @@ fn log(host: &str, elf: &Path) -> Result<()> {
 
     let mut waiting = false;
     loop {
-        let mut device = match connect(host, LOG_PORT) {
+        let mut device = match connect(host, log_wire::PORT) {
             Ok(device) => device,
             Err(e) => {
                 if !waiting {
@@ -430,17 +321,21 @@ fn capture(host: &str, channels: &[u8], passive: bool) -> Result<()> {
             (1..=32).contains(&channel),
             "channel {channel} is not 1 to 32"
         );
-        mask |= 1 << (channel - 1);
+        mask |= Subscription::bit(channel);
     }
-    let mut subscription = mask.to_le_bytes().to_vec();
-    subscription.extend_from_slice(&if passive { mask } else { 0 }.to_le_bytes());
+    let subscription = Subscription {
+        channels: mask,
+        passive: if passive { mask } else { 0 },
+    }
+    .encode();
 
     let mut out = std::io::stdout().lock();
     let mut waiting = false;
     loop {
-        let mut device = match connect(host, CAPTURE_PORT) {
-            Ok(device) => device,
-            Err(e) => {
+        let mut device = match connect_service(host, capture::PORT) {
+            Ok((device, _)) => device,
+            Err(Unreachable::Refused(e)) => return Err(e),
+            Err(Unreachable::Away(e)) => {
                 if !waiting {
                     eprintln!("({e:#}; retrying)");
                     waiting = true;
@@ -457,9 +352,14 @@ fn capture(host: &str, channels: &[u8], passive: bool) -> Result<()> {
         );
 
         let mut device = BufReader::new(device);
-        let mut record = [0; CAPTURE_RECORD];
+        let mut header = [0; capture::HEADER_LEN];
+        let mut payload = vec![0; usize::from(u16::MAX)];
         loop {
-            match device.read_exact(&mut record) {
+            let read = device.read_exact(&mut header).and_then(|()| {
+                let len = capture::Header::decode(&header).len;
+                device.read_exact(&mut payload[..usize::from(len)])
+            });
+            match read {
                 Ok(()) => {}
                 // The device closes the capture cleanly only when another client takes it over
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -469,26 +369,57 @@ fn capture(host: &str, channels: &[u8], passive: bool) -> Result<()> {
                 Err(_) => break,
             }
 
-            let micros = u64::from_le_bytes(record[..8].try_into().unwrap());
-            let channel = record[8];
-            let data = u16::from_le_bytes([record[10], record[11]]);
-            let time = format!("{:>5}.{:06}", micros / 1_000_000, micros % 1_000_000);
-            let line = match record[9] {
-                0 => format!("{time} {channel:>2} gap"),
-                1 => format!("{time} {channel:>2} rx {data:02x}"),
-                2 => format!("{time} {channel:>2} framing {data:03x}"),
-                3 => format!("{time} {channel:>2} parity {data:03x}"),
-                4 => format!("{time} {channel:>2} tx {data:02x}"),
-                5 => format!("{time}  - lost {data}"),
-                kind => format!("{time} {channel:>2} unknown-{kind} {data:04x}"),
-            };
+            let header = capture::Header::decode(&header);
+            let event = Event::decode(header.kind, &payload[..usize::from(header.len)]);
             // Stop when the output goes away (`| head`)
-            if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+            if writeln!(out, "{}", capture_line(&header, &event))
+                .and_then(|()| out.flush())
+                .is_err()
+            {
                 return Ok(());
             }
         }
         eprintln!("(disconnected: the device may be restarting)");
     }
+}
+
+/// The line of a capture record.
+fn capture_line(header: &capture::Header, event: &Event) -> String {
+    let micros = header.time_us;
+    let time = format!("{:>5}.{:06}", micros / 1_000_000, micros % 1_000_000);
+    let channel = header.channel;
+    match *event {
+        Event::Gap => format!("{time} {channel:>2} gap"),
+        Event::Rx(byte) => format!("{time} {channel:>2} rx {byte:02x}"),
+        Event::Tx(byte) => format!("{time} {channel:>2} tx {byte:02x}"),
+        Event::Framing(raw) => format!("{time} {channel:>2} framing {raw:03x}"),
+        Event::Parity(raw) => format!("{time} {channel:>2} parity {raw:03x}"),
+        Event::Lost(count) => format!("{time}  - lost {count}"),
+        Event::CanRx(id, data) => format!("{time} {channel:>2} can-rx {}", can_frame(id, data)),
+        Event::CanTx(id, data) => format!("{time} {channel:>2} can-tx {}", can_frame(id, data)),
+        Event::CanError(code) => format!("{time} {channel:>2} can-error {code:08x}"),
+        Event::Unknown { kind, payload } => {
+            format!("{time} {channel:>2} unknown-{kind} {}", hex(payload))
+        }
+    }
+}
+
+/// A CAN frame: its identifier, its length, its data.
+fn can_frame(id: CanId, data: &[u8]) -> String {
+    let mut line = if id.is_extended() {
+        format!("{:08x}", id.id())
+    } else {
+        format!("{:03x}", id.id())
+    };
+    if id.is_remote() {
+        line.push_str(" remote");
+    } else {
+        line.push_str(&format!(" [{}]", data.len()));
+        for byte in data {
+            line.push_str(&format!(" {byte:02x}"));
+        }
+    }
+    line
 }
 
 fn print_frame(frame: &defmt_decoder::Frame, locations: &Locations) {
@@ -515,6 +446,56 @@ fn print_frame(frame: &defmt_decoder::Frame, locations: &Locations) {
     );
 }
 
+/// Why a service could not be reached.
+enum Unreachable {
+    /// For now: the device is away, or restarting.
+    Away(anyhow::Error),
+    /// For good: the device does not speak a protocol this tool speaks.
+    Refused(anyhow::Error),
+}
+
+impl Unreachable {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Away(e) | Self::Refused(e) => e,
+        }
+    }
+}
+
+/// Connect to the service on `port`, which starts with the device's descriptor: the
+/// connection, and the descriptor, of a protocol version this tool speaks.
+fn connect_service(host: &str, port: u16) -> Result<(TcpStream, Descriptor), Unreachable> {
+    let mut stream = connect(host, port).map_err(Unreachable::Away)?;
+    let mut bytes = [0; device::LEN];
+    let read = stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .and_then(|()| stream.read_exact(&mut bytes));
+    let predates = || {
+        anyhow::anyhow!(
+            "{host} sent no descriptor: its firmware predates upkeep's protocol versions, so \
+             install a newer one by wire"
+        )
+    };
+    match read {
+        Ok(()) => {}
+        // A firmware that waits for the client to speak first
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            return Err(Unreachable::Refused(predates()));
+        }
+        Err(e) => {
+            return Err(Unreachable::Away(
+                anyhow::Error::new(e).context(format!("{host} closed the connection")),
+            ));
+        }
+    }
+    let descriptor = Descriptor::decode(&bytes).ok_or_else(|| Unreachable::Refused(predates()))?;
+    firmware::check_version(descriptor.version, host).map_err(Unreachable::Refused)?;
+    stream
+        .set_read_timeout(None)
+        .map_err(|e| Unreachable::Away(e.into()))?;
+    Ok((stream, descriptor))
+}
+
 fn connect(host: &str, port: u16) -> Result<TcpStream> {
     let address = (host, port)
         .to_socket_addrs()
@@ -537,4 +518,60 @@ fn connect(host: &str, port: u16) -> Result<TcpStream> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(channel: u8, event: Event) -> String {
+        let header = capture::Header {
+            time_us: 812_402_113,
+            channel,
+            kind: event.kind(),
+            len: 0,
+        };
+        capture_line(&header, &event)
+    }
+
+    /// The lines of serial buses are what `fujitsu-proto`'s `spy` example reads.
+    #[test]
+    fn serial_lines() {
+        assert_eq!(line(1, Event::Gap), "  812.402113  1 gap");
+        assert_eq!(line(1, Event::Rx(0xde)), "  812.402113  1 rx de");
+        assert_eq!(line(2, Event::Tx(0x0f)), "  812.402113  2 tx 0f");
+        assert_eq!(line(1, Event::Parity(0x3a5)), "  812.402113  1 parity 3a5");
+        assert_eq!(line(1, Event::Framing(0x2)), "  812.402113  1 framing 002");
+        assert_eq!(line(0, Event::Lost(3)), "  812.402113  - lost 3");
+    }
+
+    #[test]
+    fn can_lines() {
+        assert_eq!(
+            line(3, Event::CanRx(CanId::standard(0x123), &[1, 0xab])),
+            "  812.402113  3 can-rx 123 [2] 01 ab"
+        );
+        assert_eq!(
+            line(3, Event::CanTx(CanId::extended(0x18ff50e5), &[])),
+            "  812.402113  3 can-tx 18ff50e5 [0]"
+        );
+        assert_eq!(
+            line(3, Event::CanRx(CanId::standard(0x7).remote(), &[])),
+            "  812.402113  3 can-rx 007 remote"
+        );
+        assert_eq!(
+            line(3, Event::CanError(0x40)),
+            "  812.402113  3 can-error 00000040"
+        );
+        assert_eq!(
+            line(
+                3,
+                Event::Unknown {
+                    kind: 99,
+                    payload: &[1, 2]
+                }
+            ),
+            "  812.402113  3 unknown-99 0102"
+        );
+    }
 }

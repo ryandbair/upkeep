@@ -1,0 +1,10 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+# Flashes over the USB serial with espflash, then shows the log over the USB JTAG with probe-rs
+# (RTT): see `run.sh`
+runner = "./run.sh"
+
+[env]
+DEFMT_LOG = "info"

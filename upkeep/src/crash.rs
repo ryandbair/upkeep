@@ -8,8 +8,8 @@
 //! Where the record lives depends on the platform:
 //! - `cortex-m`: at `__upkeep_crash`, which the linker script must define: the address of 256
 //!   bytes of RAM at the same place in every firmware (an update that crashes is reported by the
-//!   one it rolls back to), that nothing else uses, the bootloader included: e.g. the Pico 2 W's
-//!   `layout.x`.
+//!   one it rolls back to), that nothing else uses, the bootloader included: e.g. the RP2350
+//!   `layout.x` of `templates/rp2350`.
 //! - `esp`: in RTC fast memory, which restarts keep (see `esp::crash_record`).
 
 use core::cell::RefCell;

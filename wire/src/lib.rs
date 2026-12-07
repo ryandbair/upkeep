@@ -1,0 +1,24 @@
+//! The wire formats of upkeep: what the firmware (the `upkeep` crate) and the host tool
+//! (`upkeep-cli`) exchange, defined once for both.
+//!
+//! - [`device`]: what a firmware says of itself (its board, its Matter vendor and product), in
+//!   its ELF and first thing on every connection to the update and capture services.
+//! - [`update`]: a signed firmware image, sent to the update service.
+//! - [`capture`]: the records of the bus capture service, and the queue that holds them on the
+//!   device.
+//! - [`commissioning`]: the record of the device's own pairing code, in its FACTORY partition.
+//! - [`log`]: the log service, a stream of `defmt` frames.
+//!
+//! All integers are little-endian.
+#![no_std]
+
+pub mod capture;
+pub mod commissioning;
+pub mod device;
+pub mod log;
+pub mod update;
+
+/// The version of the protocols of the update and capture services, which the device sends in
+/// its [`device::Descriptor`] when a client connects. It changes whenever either protocol does;
+/// a client speaks the versions it knows, and tells the user to update it on newer ones.
+pub const VERSION: u16 = 1;

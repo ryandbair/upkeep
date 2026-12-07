@@ -3,36 +3,18 @@
 //! device needs to check commissioners with. The passcode itself is never on the device: only in
 //! the QR code and the manual pairing code that `upkeep provision` hands out.
 //!
-//! The record, little-endian, at the start of its own flash partition:
-//!
-//! | offset | bytes | |
-//! |---|---|---|
-//! | 0 | 8 | [`MAGIC`] |
-//! | 8 | 2 | discriminator (12 bits) |
-//! | 10 | 1 | salt length (16 to 32) |
-//! | 11 | 1 | 0 |
-//! | 12 | 4 | PBKDF2 iteration count (1,000 to 100,000) |
-//! | 16 | 32 | salt, zero-padded |
-//! | 48 | 97 | verifier: `w0`, then `L` |
-//! | 145 | 3 | 0 |
-//! | 148 | 8 | [`MAGIC`] again: the record was written whole |
+//! The record is that of [`upkeep_wire::commissioning`], at the start of its own flash partition.
 
 use embedded_storage_async::nor_flash::ReadNorFlash;
 use rs_matter_embassy::matter::pairing::{
     DevCommData, SPAKE2P_VERIFIER_SALT_LEN, SPAKE2P_VERIFIER_STR_LEN, VerifierCommData,
 };
+use upkeep_wire::commissioning::{SALT_MAX, VERIFIER_LEN};
 
-/// The first and last bytes of a record.
-pub const MAGIC: [u8; 8] = *b"UPKCOMM1";
+pub use upkeep_wire::commissioning::LEN as RECORD_LEN;
 
-const SALT: usize = 16;
-const VERIFIER: usize = SALT + SPAKE2P_VERIFIER_SALT_LEN;
-const END: usize = 148;
-
-/// Bytes of a record (a multiple of 4, as flash reads want).
-pub const RECORD_LEN: usize = END + MAGIC.len();
-
-const _: () = assert!(VERIFIER + SPAKE2P_VERIFIER_STR_LEN <= END);
+const _: () = assert!(SALT_MAX == SPAKE2P_VERIFIER_SALT_LEN);
+const _: () = assert!(VERIFIER_LEN == SPAKE2P_VERIFIER_STR_LEN);
 
 /// A record, as read from flash; [`read`] hands out commissioning data borrowed from it.
 pub type Record = [u8; RECORD_LEN];
@@ -44,25 +26,14 @@ pub async fn read<'a, F: ReadNorFlash>(
     record: &'a mut Record,
 ) -> Option<DevCommData<'a>> {
     partition.read(0, record).await.ok()?;
-    let record: &'a Record = record;
-
-    if record[..MAGIC.len()] != MAGIC || record[END..] != MAGIC {
-        return None;
-    }
-
-    let discriminator = u16::from_le_bytes([record[8], record[9]]);
-    let salt_len = usize::from(record[10]);
-    let iterations = u32::from_le_bytes([record[12], record[13], record[14], record[15]]);
-    if discriminator > 0xfff || salt_len > SPAKE2P_VERIFIER_SALT_LEN {
-        return None;
-    }
+    let record = upkeep_wire::commissioning::Record::decode(record)?;
 
     // Checks the lengths and the iteration count
     VerifierCommData::new(
-        discriminator,
-        &record[VERIFIER..VERIFIER + SPAKE2P_VERIFIER_STR_LEN],
-        &record[SALT..SALT + salt_len],
-        iterations,
+        record.discriminator,
+        record.verifier,
+        record.salt,
+        record.iterations,
     )
     .ok()
     .map(DevCommData::Verifier)

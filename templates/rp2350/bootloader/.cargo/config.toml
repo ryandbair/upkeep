@@ -1,0 +1,6 @@
+[build]
+target = "thumbv8m.main-none-eabihf"
+
+[target."thumbv8m.main-none-eabihf"]
+# Writes the bootloader; the firmware goes in with its own `cargo run`
+runner = "probe-rs download --chip RP235x"

@@ -12,9 +12,9 @@
 //! not get there within [`TRIAL_TIMEOUT`] ([`trial`]), the device restarts unconfirmed, and the
 //! previous firmware comes back.
 //!
-//! The protocol, on TCP [`PORT`]: the client sends [`MAGIC`], the image length (u32,
-//! little-endian), the signature (64 bytes) and the image; the device answers one line, `OK` or
-//! `ERR` and why, and restarts after `OK`.
+//! The protocol is that of [`upkeep_wire::update`], on TCP [`PORT`]: the device sends its
+//! descriptor, the client the header and the image; the device answers one line, `OK` or `ERR`
+//! and why, and restarts after `OK`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,8 +25,11 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::{Read, Write as _};
+use upkeep_wire::update::{HEADER_LEN, Header};
 
 use crate::net::{Buffers, End, Tcp};
+
+pub use upkeep_wire::update::PORT;
 
 #[cfg(feature = "embassy-boot")]
 mod embassy_boot;
@@ -37,12 +40,6 @@ mod esp_ota;
 pub use embassy_boot::EmbassyBoot;
 #[cfg(feature = "esp")]
 pub use esp_ota::EspOta;
-
-/// The TCP port of the update server.
-pub const PORT: u16 = 19022;
-
-/// What an update starts with: protocol version 1.
-pub const MAGIC: [u8; 4] = *b"FJU1";
 
 /// How long a new firmware has to get on the network and confirm itself.
 pub const TRIAL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -163,7 +160,10 @@ impl<S: Slots> Updater<S> {
         tcp.serve("update", PORT, TIMEOUT, false, Buffers { rx, tx }, async |socket, peer| {
             info!("update: client {} connected", peer);
 
-            let result = self.receive(socket, &mut chunk.0).await;
+            let result = match socket.write_all(crate::descriptor()).await {
+                Ok(()) => self.receive(socket, &mut chunk.0).await,
+                Err(_) => return (End::Abort, true),
+            };
             let reply = match &result {
                 Ok(()) => "OK",
                 Err(Failed(why)) => {
@@ -188,15 +188,13 @@ impl<S: Slots> Updater<S> {
     }
 
     async fn receive<R: Read>(&self, socket: &mut R, chunk: &mut [u8; CHUNK]) -> Result<(), Failed> {
-        let mut header = [0; 4 + 4 + 64];
+        let mut header = [0; HEADER_LEN];
         read_exact(socket, &mut header)
             .await
             .map_err(|_| Failed("ERR incomplete header"))?;
-        let [m0, m1, m2, m3, l0, l1, l2, l3, signature @ ..] = header;
-        if [m0, m1, m2, m3] != MAGIC {
-            return Err(Failed("ERR not an update (or another protocol version)"));
-        }
-        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+        let Header { len, signature } =
+            Header::decode(&header).ok_or(Failed("ERR not an update"))?;
+        let len = len as usize;
         let mut slots = self.slots.lock().await;
         if len == 0 || len > slots.capacity().await {
             return Err(Failed("ERR the image does not fit the firmware slot"));

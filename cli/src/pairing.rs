@@ -6,8 +6,7 @@ use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{FieldBytes, ProjectivePoint, Scalar, U256};
 use sha2::Sha256;
 
-/// Bytes of a verifier: `w0` (32), then `L` (65, uncompressed).
-pub const VERIFIER_LEN: usize = 97;
+pub use upkeep_wire::commissioning::VERIFIER_LEN;
 
 /// Discovery capabilities: BLE (bit 1).
 const DISCOVERY_BLE: u128 = 0x02;

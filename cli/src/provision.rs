@@ -1,11 +1,12 @@
 //! `upkeep provision`: give a device its own pairing code. The passcode and the discriminator are
 //! random; the device gets the SPAKE2+ verifier of the passcode, written to its FACTORY
 //! partition; the passcode goes into the QR code and the manual pairing code, which are saved
-//! here (and shown). The record is the one `upkeep::commissioning` reads.
+//! here (and shown). The record is that of `upkeep_wire::commissioning`.
 //!
-//! The Pico 2 W is reached through a debug probe, with probe-rs; the ESP32-C6 over its USB
-//! serial, with espflash (probe-rs cannot read its flash), and its partition table says where
-//! the FACTORY partition is.
+//! The device is reached as its board's scheme says: an embassy-boot board through a debug
+//! probe, with probe-rs, its FACTORY partition where its linker script says; an ESP-IDF board
+//! over its USB serial, with espflash (probe-rs cannot read its flash), its FACTORY partition
+//! where its partition table says.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -16,23 +17,17 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::{Color, EcLevel, QrCode};
+use upkeep_wire::commissioning::{self, Record, SALT_MAX};
 
-use crate::pairing::{self, VERIFIER_LEN};
-
-/// The first and last bytes of a record.
-const MAGIC: &[u8; 8] = b"UPKCOMM1";
-/// Bytes of a record: see `upkeep::commissioning`.
-const RECORD_LEN: usize = 156;
-const SALT: usize = 16;
-const SALT_LEN: usize = 32;
-const VERIFIER: usize = 48;
-const END: usize = 148;
+use crate::boards::Scheme;
+use crate::firmware::{Firmware, espflash, temp_path};
+use crate::pairing;
 
 /// The PBKDF2 iteration count of the verifier: what a commissioner spends on the passcode, and
 /// someone who got hold of the verifier on each guess.
 const ITERATIONS: u32 = 10_000;
 
-/// Where the ESP32-C6's partition table is in flash, and its size (those of ESP-IDF).
+/// Where the partition table of the ESP32 chips is in flash, and its size (those of ESP-IDF).
 const PARTITION_TABLE: u64 = 0x8000;
 const PARTITION_TABLE_LEN: usize = 0xc00;
 /// Bytes of an entry of the partition table.
@@ -43,47 +38,60 @@ const PARTITION_MAGIC: [u8; 2] = [0xaa, 0x50];
 const FACTORY_PARTITION: [u8; 2] = [0x40, 0x00];
 
 /// How the device is reached.
-pub enum Access {
-    /// Through a debug probe, with probe-rs (the Pico 2 W): `chip` as probe-rs names it, and the
-    /// `address` of the FACTORY partition.
-    Probe { chip: String, address: u64 },
-    /// Over its USB serial, with espflash (the ESP32-C6).
-    Serial,
+enum Access {
+    /// Through a debug probe, with probe-rs: `chip` as probe-rs names it, and the `address` of
+    /// the FACTORY partition.
+    Probe { chip: &'static str, address: u64 },
+    /// Over its USB serial, with espflash: `chip` as espflash names it.
+    Serial { chip: &'static str },
 }
 
 impl Access {
+    /// How `firmware`'s device is reached.
+    fn of(firmware: &Firmware) -> Result<Self> {
+        Ok(match firmware.spec.scheme {
+            Scheme::EmbassyBoot {
+                flash_base,
+                probe_chip,
+            } => Self::Probe {
+                chip: probe_chip,
+                address: flash_base + firmware.symbol("__factory_start")?,
+            },
+            Scheme::EspIdf { chip } => Self::Serial { chip },
+        })
+    }
+
     /// The address of the FACTORY partition, and the record there (or whatever is in its place).
     fn read(&self) -> Result<(u64, Vec<u8>)> {
-        match self {
+        match *self {
             Self::Probe { chip, address } => {
-                Ok((*address, probe_read(chip, *address, RECORD_LEN)?))
+                Ok((address, probe_read(chip, address, commissioning::LEN)?))
             }
-            Self::Serial => {
-                let table = espflash_read(PARTITION_TABLE, PARTITION_TABLE_LEN)?;
+            Self::Serial { chip } => {
+                let table = espflash_read(chip, PARTITION_TABLE, PARTITION_TABLE_LEN)?;
                 let (offset, size) = factory_partition(&table)?;
                 ensure!(
-                    size as usize >= RECORD_LEN,
+                    size as usize >= commissioning::LEN,
                     "the FACTORY partition ({size} bytes) is too small for the record"
                 );
                 let offset = u64::from(offset);
-                Ok((offset, espflash_read(offset, RECORD_LEN)?))
+                Ok((offset, espflash_read(chip, offset, commissioning::LEN)?))
             }
         }
     }
 
     /// Write `record` at `address`, and restart the device.
     fn write(&self, address: u64, record: &[u8]) -> Result<()> {
-        match self {
+        match *self {
             Self::Probe { chip, .. } => probe_write(chip, address, record),
-            Self::Serial => espflash_write(address, record),
+            Self::Serial { chip } => espflash_write(chip, address, record),
         }
     }
 }
 
 pub struct Options {
-    pub access: Access,
-    pub vid: u16,
-    pub pid: u16,
+    /// The firmware build: the board, the partitions, the vendor and product IDs.
+    pub firmware: Firmware,
     /// Where to save the QR code; by default `pairing-<manual code>.svg`.
     pub qr: Option<PathBuf>,
     /// Replace the record of a device that already has one.
@@ -92,15 +100,18 @@ pub struct Options {
 
 pub fn provision(options: Options) -> Result<()> {
     let Options {
-        access,
-        vid,
-        pid,
+        firmware,
         qr,
         force,
     } = options;
+    let access = Access::of(&firmware)?;
 
     let (address, current) = access.read()?;
-    if current.len() == RECORD_LEN && &current[..8] == MAGIC && &current[END..] == MAGIC {
+    let provisioned = <&[u8; commissioning::LEN]>::try_from(&*current)
+        .ok()
+        .and_then(Record::decode)
+        .is_some();
+    if provisioned {
         ensure!(
             force,
             "the device already has its pairing code (its QR code is wherever it was saved \
@@ -116,14 +127,17 @@ pub fn provision(options: Options) -> Result<()> {
         }
     };
     let discriminator = u16::from_le_bytes(random()) & 0xfff;
-    let salt: [u8; SALT_LEN] = random();
-    let record = record(
+    let salt: [u8; SALT_MAX] = random();
+    let record = Record {
         discriminator,
-        &salt,
-        &pairing::verifier(passcode, &salt, ITERATIONS),
-    );
+        iterations: ITERATIONS,
+        salt: &salt,
+        verifier: &pairing::verifier(passcode, &salt, ITERATIONS),
+    }
+    .encode();
 
-    let payload = pairing::qr_payload(vid, pid, discriminator, passcode);
+    let device = firmware.descriptor;
+    let payload = pairing::qr_payload(device.vid, device.pid, discriminator, passcode);
     let manual = pairing::manual_code(discriminator, passcode);
     let code = QrCode::with_error_correction_level(&payload, EcLevel::M)?;
 
@@ -152,19 +166,6 @@ pub fn provision(options: Options) -> Result<()> {
     );
 
     Ok(())
-}
-
-/// The record of `upkeep::commissioning`.
-fn record(discriminator: u16, salt: &[u8; SALT_LEN], verifier: &[u8; VERIFIER_LEN]) -> Vec<u8> {
-    let mut record = vec![0; RECORD_LEN];
-    record[..8].copy_from_slice(MAGIC);
-    record[8..10].copy_from_slice(&discriminator.to_le_bytes());
-    record[10] = SALT_LEN as u8;
-    record[12..16].copy_from_slice(&ITERATIONS.to_le_bytes());
-    record[SALT..SALT + SALT_LEN].copy_from_slice(salt);
-    record[VERIFIER..VERIFIER + VERIFIER_LEN].copy_from_slice(verifier);
-    record[END..].copy_from_slice(MAGIC);
-    record
 }
 
 /// The QR code, with the manual pairing code and the payload under it.
@@ -227,7 +228,7 @@ fn probe_read(chip: &str, address: u64, len: usize) -> Result<Vec<u8>> {
 
 /// Write `record` at `address`, through probe-rs, and restart the device.
 fn probe_write(chip: &str, address: u64, record: &[u8]) -> Result<()> {
-    let path = crate::temp_path("factory");
+    let path = temp_path("factory");
     fs::write(&path, record)?;
     let result = probe_rs(&[
         "download",
@@ -281,13 +282,14 @@ fn factory_partition(table: &[u8]) -> Result<(u32, u32)> {
         )
 }
 
-/// Read `len` bytes of the ESP32-C6's flash at `offset`, with espflash (which restarts it after).
-fn espflash_read(offset: u64, len: usize) -> Result<Vec<u8>> {
-    let path = crate::temp_path("read");
-    let result = crate::espflash(&[
+/// Read `len` bytes of the flash of the ESP32 `chip` at `offset`, with espflash (which restarts
+/// it after).
+fn espflash_read(chip: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let path = temp_path("read");
+    let result = espflash(&[
         OsStr::new("read-flash"),
         OsStr::new("--chip"),
-        OsStr::new("esp32c6"),
+        OsStr::new(chip),
         OsStr::new(&format!("{offset:#x}")),
         OsStr::new(&format!("{len:#x}")),
         path.as_os_str(),
@@ -297,14 +299,15 @@ fn espflash_read(offset: u64, len: usize) -> Result<Vec<u8>> {
     result
 }
 
-/// Write `record` at `offset` of the ESP32-C6's flash, with espflash, and restart the device.
-fn espflash_write(offset: u64, record: &[u8]) -> Result<()> {
-    let path = crate::temp_path("factory");
+/// Write `record` at `offset` of the flash of the ESP32 `chip`, with espflash, and restart the
+/// device.
+fn espflash_write(chip: &str, offset: u64, record: &[u8]) -> Result<()> {
+    let path = temp_path("factory");
     fs::write(&path, record)?;
-    let result = crate::espflash(&[
+    let result = espflash(&[
         OsStr::new("write-bin"),
         OsStr::new("--chip"),
-        OsStr::new("esp32c6"),
+        OsStr::new(chip),
         OsStr::new("--after"),
         OsStr::new("hard-reset"),
         OsStr::new(&format!("{offset:#x}")),
@@ -323,20 +326,6 @@ fn random<const N: usize>() -> [u8; N] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn record_matches_upkeep_commissioning() {
-        let record = record(0xabc, &[7; SALT_LEN], &[9; VERIFIER_LEN]);
-
-        assert_eq!(record.len() % 4, 0);
-        assert_eq!(&record[..8], MAGIC);
-        assert_eq!(&record[8..12], &[0xbc, 0x0a, 32, 0]);
-        assert_eq!(&record[12..16], &10_000u32.to_le_bytes());
-        assert_eq!(&record[16..48], &[7; 32]);
-        assert_eq!(&record[48..145], &[9; 97]);
-        assert_eq!(&record[145..148], &[0; 3]);
-        assert_eq!(&record[148..], MAGIC);
-    }
 
     /// An entry of an ESP-IDF partition table.
     fn entry(kind: u8, subtype: u8, offset: u32, size: u32, label: &str) -> Vec<u8> {

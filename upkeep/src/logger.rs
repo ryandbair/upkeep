@@ -21,7 +21,7 @@ use rtt_target::{ChannelMode, UpChannel, rtt_init};
 use crate::net::{Buffers, End, Tcp};
 
 /// The TCP port of the log stream: that of `defmt-print tcp`, which can read it as well.
-pub const PORT: u16 = 19021;
+pub use upkeep_wire::log::PORT;
 
 const RING_SIZE: usize = 16 * 1024;
 

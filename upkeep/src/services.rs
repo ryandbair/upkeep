@@ -1,7 +1,8 @@
 //! What the device serves next to Matter, on its own TCP ports: the log ([`logger::serve`]),
-//! firmware updates ([`Updater::serve`]) and the bus capture ([`capture::serve`]). They run as
-//! the user task of the Matter stack, on its native network stack: `embassy-net` (Wi-Fi,
-//! Ethernet), or OpenThread (Thread, with the `openthread` feature).
+//! firmware updates ([`Updater::serve`]) and, with the `capture` feature, the bus capture
+//! (`capture::serve`). They run as the user task of the Matter stack, on its native network
+//! stack: `embassy-net` (Wi-Fi, Ethernet), or OpenThread (Thread, with the `openthread`
+//! feature).
 
 use core::future::pending;
 
@@ -18,9 +19,9 @@ use rs_matter_embassy::matter::error::Error;
 use rs_matter_embassy::stack::UserTask;
 use rs_matter_embassy::stack::net::{NativeTask, NetStack};
 
+use crate::logger;
 use crate::net::{Enet, Tcp};
 use crate::update::{self, Chunk, Slots, Updater};
-use crate::{capture, logger};
 
 /// The socket buffers, kept out of the futures (which live in the bump arena of the stack).
 /// OpenThread has its own.
@@ -30,7 +31,9 @@ struct Buffers {
     update_rx: [u8; update::CHUNK],
     update_tx: [u8; 64],
     chunk: Chunk,
+    #[cfg(feature = "capture")]
     capture_rx: [u8; 64],
+    #[cfg(feature = "capture")]
     capture_tx: [u8; 1536],
 }
 
@@ -41,7 +44,9 @@ static BUFFERS: Mutex<CriticalSectionRawMutex, Buffers> = Mutex::new(Buffers {
     update_rx: [0; update::CHUNK],
     update_tx: [0; 64],
     chunk: Chunk([0; update::CHUNK]),
+    #[cfg(feature = "capture")]
     capture_rx: [0; 64],
+    #[cfg(feature = "capture")]
     capture_tx: [0; 1536],
 });
 
@@ -77,15 +82,22 @@ async fn serve<T: Tcp, S: Slots>(tcp: &T, updater: &Updater<S>, announce: impl F
         update_rx,
         update_tx,
         chunk,
+        #[cfg(feature = "capture")]
         capture_rx,
+        #[cfg(feature = "capture")]
         capture_tx,
     } = &mut *buffers;
+
+    #[cfg(feature = "capture")]
+    let capture = crate::capture::serve(tcp, capture_rx, capture_tx);
+    #[cfg(not(feature = "capture"))]
+    let capture = core::future::ready(());
 
     join4(
         announce,
         logger::serve(tcp, log_rx, log_tx),
         updater.serve(tcp, update_rx, update_tx, chunk),
-        capture::serve(tcp, capture_rx, capture_tx),
+        capture,
     )
     .await;
 }
@@ -132,12 +144,13 @@ async fn announce<S: Slots>(iface: Iface<'_>, updater: &Updater<S>) {
 /// Log the host name (`hostname`, in hex) and the ports of the services.
 fn log_ports(hostname: &[u8; 16]) {
     info!(
-        "Host name {=str}.local; log on TCP {}, updates on TCP {}, capture on TCP {}",
+        "Host name {=str}.local; log on TCP {}, updates on TCP {}",
         core::str::from_utf8(hostname).unwrap_or("?"),
         logger::PORT,
-        update::PORT,
-        capture::PORT
+        update::PORT
     );
+    #[cfg(feature = "capture")]
+    info!("Bus capture on TCP {}", crate::capture::PORT);
 }
 
 /// `bytes` in upper-case hex, as the Matter mDNS responder names the host.

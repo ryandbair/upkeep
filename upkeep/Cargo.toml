@@ -2,7 +2,7 @@
 name = "upkeep"
 version = "0.1.0"
 edition = "2024"
-description = "Upkeep of Embassy + rs-matter devices over the network: the log, signed firmware updates (embassy-boot or ESP-IDF OTA), crash reports, factory reset"
+description = "Upkeep of Embassy + rs-matter devices over the network: the log, signed firmware updates (embassy-boot or ESP-IDF OTA), crash reports, factory reset, bus capture"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -17,8 +17,12 @@ esp = ["dep:esp-hal", "dep:esp-bootloader-esp-idf"]
 embassy-boot = ["dep:embassy-boot"]
 ## Serve over Thread too: OpenThread's TCP
 openthread = ["rs-matter-embassy/openthread", "rs-matter-embassy/openthread-tcp"]
+## Serve the bus capture: for firmwares that drive buses (serial, CAN) and record them
+capture = []
 
 [dependencies]
+upkeep-wire = { workspace = true }
+
 defmt = { version = "1", features = ["ip_in_core"] }
 rtt-target = "0.6"
 critical-section = "1.2"
