@@ -9,12 +9,14 @@
 //!
 //! The new firmware runs on trial: it confirms itself ([`Updater::confirm`]) once it is back on
 //! the network, where the next update can reach it. If it crashes, hangs (the watchdog) or does
-//! not get there within [`TRIAL_TIMEOUT`] ([`trial`]), the device restarts unconfirmed, and the
-//! previous firmware comes back.
+//! not get there within [`TRIAL_TIMEOUT`] ([`trial`], which [`watchdog::run`] runs), the device
+//! restarts unconfirmed, and the previous firmware comes back.
 //!
 //! The protocol is that of [`upkeep_wire::update`], on TCP [`PORT`]: the device sends its
-//! descriptor, the client the header and the image; the device answers one line, `OK` or `ERR`
-//! and why, and restarts after `OK`.
+//! descriptor and the capacity of the slot, the client the header and the image; the device
+//! answers one line, `OK` or `ERR` and why, and restarts after `OK`.
+//!
+//! [`watchdog::run`]: crate::watchdog::run
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -99,16 +101,20 @@ pub trait Slots {
 #[derive(Clone, Copy, Debug, defmt::Format)]
 pub struct SlotError;
 
-/// Restart unconfirmed, for the previous firmware to come back, if a firmware on trial does not
-/// confirm itself within [`TRIAL_TIMEOUT`]. For the firmware to run when
-/// [`Updater::boot_state`] says [`Boot::Trial`].
-pub async fn trial() {
+/// Restart unconfirmed, for the previous firmware to come back, if the running firmware does
+/// not confirm itself within [`TRIAL_TIMEOUT`] of starting this: a firmware on trial, or one
+/// that has not checked how it was booted ([`Updater::boot_state`]) by then. [`watchdog::run`]
+/// runs it.
+///
+/// [`watchdog::run`]: crate::watchdog::run
+pub async fn trial() -> ! {
     Timer::after(TRIAL_TIMEOUT).await;
     if !CONFIRMED.load(Ordering::Relaxed) {
         error!("update: the new firmware did not get on the network; rolling back");
         Timer::after_millis(100).await;
         crate::restart()
     }
+    core::future::pending().await
 }
 
 /// Updates of the firmware, into `S`.
@@ -157,26 +163,39 @@ impl<S: Slots> Updater<S> {
     /// has no TCP listener or socket for it.
     pub async fn serve<T: Tcp>(&self, tcp: &T, rx: &mut [u8], tx: &mut [u8], chunk: &mut Chunk) {
         let mut updated = false;
-        tcp.serve("update", PORT, TIMEOUT, false, Buffers { rx, tx }, async |socket, peer| {
-            info!("update: client {} connected", peer);
+        tcp.serve(
+            "update",
+            PORT,
+            TIMEOUT,
+            false,
+            Buffers { rx, tx },
+            async |socket, peer| {
+                info!("update: client {} connected", peer);
 
-            let result = match socket.write_all(crate::descriptor()).await {
-                Ok(()) => self.receive(socket, &mut chunk.0).await,
-                Err(_) => return (End::Abort, true),
-            };
-            let reply = match &result {
-                Ok(()) => "OK",
-                Err(Failed(why)) => {
-                    warn!("update: failed: {=str}", why);
-                    why
+                if socket.write_all(crate::descriptor()).await.is_err() {
+                    return (End::Abort, true);
                 }
-            };
-            let _ = socket.write_all(reply.as_bytes()).await;
-            let _ = socket.write_all(b"\n").await;
+                let capacity = self.slots.lock().await.capacity().await;
+                let capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+                if socket.write_all(&capacity.to_le_bytes()).await.is_err() {
+                    return (End::Abort, true);
+                }
 
-            updated = result.is_ok();
-            (End::Close, !updated)
-        })
+                let result = self.receive(socket, &mut chunk.0).await;
+                let reply = match &result {
+                    Ok(()) => "OK",
+                    Err(Failed(why)) => {
+                        warn!("update: failed: {=str}", why);
+                        why
+                    }
+                };
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.write_all(b"\n").await;
+
+                updated = result.is_ok();
+                (End::Close, !updated)
+            },
+        )
         .await;
 
         if updated {
@@ -187,7 +206,11 @@ impl<S: Slots> Updater<S> {
         }
     }
 
-    async fn receive<R: Read>(&self, socket: &mut R, chunk: &mut [u8; CHUNK]) -> Result<(), Failed> {
+    async fn receive<R: Read>(
+        &self,
+        socket: &mut R,
+        chunk: &mut [u8; CHUNK],
+    ) -> Result<(), Failed> {
         let mut header = [0; HEADER_LEN];
         read_exact(socket, &mut header)
             .await

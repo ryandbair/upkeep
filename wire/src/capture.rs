@@ -1,6 +1,7 @@
 //! The bus capture service: a spy on the buses that the firmware drives, below any framing, so
 //! frames of unknown types or lengths, or garbled ones, show as they were. Serial buses record
-//! characters, idle gaps and character errors; CAN buses record frames and errors.
+//! characters, idle gaps and character errors; CAN buses record frames and errors, whose codes
+//! ([`CanError`]) are the same on every board.
 //!
 //! On TCP [`PORT`]: the device sends its [`Descriptor`](crate::device::Descriptor); the client
 //! sends its [`Subscription`], and again whenever it changes it; the device sends records, as its
@@ -123,6 +124,77 @@ impl CanId {
     }
 }
 
+/// An error a CAN controller reported ([`Event::CanError`]). The codes are the same on every
+/// board, so that captures compare across boards; a board records those its controller can
+/// tell. They follow `embedded-can`'s `ErrorKind`, and the controller's states.
+///
+/// | code | [`name`](Self::name) | |
+/// |---|---|---|
+/// | 1 | `bus-off` | [`BUS_OFF`](Self::BUS_OFF) |
+/// | 2 | `no-ack` | [`NO_ACK`](Self::NO_ACK) |
+/// | 3 | `invalid-frame` | [`INVALID_FRAME`](Self::INVALID_FRAME) |
+/// | 4 | `overrun` | [`OVERRUN`](Self::OVERRUN) |
+/// | 5 | `bit` | [`BIT`](Self::BIT) |
+/// | 6 | `stuff` | [`STUFF`](Self::STUFF) |
+/// | 7 | `crc` | [`CRC`](Self::CRC) |
+/// | 8 | `form` | [`FORM`](Self::FORM) |
+/// | 9 | `error-passive` | [`ERROR_PASSIVE`](Self::ERROR_PASSIVE) |
+/// | 10 | `tx-timeout` | [`TX_TIMEOUT`](Self::TX_TIMEOUT) |
+/// | 11 | `other` | [`OTHER`](Self::OTHER) |
+///
+/// Codes from [`BOARD`](Self::BOARD) up are a board's own, for what none of these say; its
+/// firmware documents them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanError(pub u32);
+
+impl CanError {
+    /// The controller went bus-off (too many errors): it takes no part in the bus until it has
+    /// recovered.
+    pub const BUS_OFF: Self = Self(1);
+    /// A frame the controller sent was not acknowledged: no other node at this bit rate, or a
+    /// wiring fault.
+    pub const NO_ACK: Self = Self(2);
+    /// A frame the controller would not send or take: an invalid identifier, length or DLC.
+    pub const INVALID_FRAME: Self = Self(3);
+    /// Received frames were lost: the controller's receive buffer was full.
+    pub const OVERRUN: Self = Self(4);
+    /// A bit error: the level the controller sent is not the level it read back.
+    pub const BIT: Self = Self(5);
+    /// A stuff error: more than 5 equal bits in a row.
+    pub const STUFF: Self = Self(6);
+    /// A frame with the wrong CRC.
+    pub const CRC: Self = Self(7);
+    /// A frame with a fixed-form field of the wrong level.
+    pub const FORM: Self = Self(8);
+    /// The controller's error counters passed 127: it no longer flags errors actively.
+    pub const ERROR_PASSIVE: Self = Self(9);
+    /// A frame to send did not go out in time (the bus is busy or broken), and was dropped.
+    pub const TX_TIMEOUT: Self = Self(10);
+    /// An error that the controller does not say more of.
+    pub const OTHER: Self = Self(11);
+    /// The first of the codes a board defines itself.
+    pub const BOARD: Self = Self(0x100);
+
+    /// The name of a code of the table above, as `upkeep capture` shows it; `None` for others.
+    pub fn name(self) -> Option<&'static str> {
+        const NAMES: [&str; 11] = [
+            "bus-off",
+            "no-ack",
+            "invalid-frame",
+            "overrun",
+            "bit",
+            "stuff",
+            "crc",
+            "form",
+            "error-passive",
+            "tx-timeout",
+            "other",
+        ];
+        let index = usize::try_from(self.0).ok()?.checked_sub(1)?;
+        NAMES.get(index).copied()
+    }
+}
+
 /// What happened on a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
@@ -146,8 +218,8 @@ pub enum Event<'a> {
     CanRx(CanId, &'a [u8]),
     /// A CAN frame was queued for sending.
     CanTx(CanId, &'a [u8]),
-    /// The CAN controller reported an error: its own code for it.
-    CanError(u32),
+    /// The CAN controller reported an error.
+    CanError(CanError),
     /// An event of a kind this version does not know, or a payload that does not fit its kind.
     Unknown { kind: u8, payload: &'a [u8] },
 }
@@ -180,7 +252,7 @@ impl<'a> Event<'a> {
             Self::Gap => 0,
             Self::Rx(byte) | Self::Tx(byte) => put(&[byte]),
             Self::Framing(raw) | Self::Parity(raw) => put(&raw.to_le_bytes()),
-            Self::Lost(count) | Self::CanError(count) => put(&count.to_le_bytes()),
+            Self::Lost(count) | Self::CanError(CanError(count)) => put(&count.to_le_bytes()),
             Self::CanRx(id, data) | Self::CanTx(id, data) => {
                 let data = &data[..data.len().min(MAX_CAN_DATA)];
                 out[..4].copy_from_slice(&id.0.to_le_bytes());
@@ -203,7 +275,9 @@ impl<'a> Event<'a> {
                 Some(Self::Lost(u32::from_le_bytes([c0, c1, c2, c3])))
             }
             (kind::CAN_ERROR, &[c0, c1, c2, c3]) => {
-                Some(Self::CanError(u32::from_le_bytes([c0, c1, c2, c3])))
+                Some(Self::CanError(CanError(u32::from_le_bytes([
+                    c0, c1, c2, c3,
+                ]))))
             }
             (kind::CAN_RX | kind::CAN_TX, &[i0, i1, i2, i3, ref data @ ..])
                 if data.len() <= MAX_CAN_DATA =>
@@ -398,7 +472,8 @@ mod tests {
         round_trip(Event::Framing(0x3a5));
         round_trip(Event::Parity(0x1ff));
         round_trip(Event::Lost(70_000));
-        round_trip(Event::CanError(0x8000_0001));
+        round_trip(Event::CanError(CanError::BUS_OFF));
+        round_trip(Event::CanError(CanError(0x8000_0001)));
         round_trip(Event::CanRx(CanId::standard(0x123), &[1, 2, 3]));
         round_trip(Event::CanTx(CanId::extended(0x18ff_50e5), &[0; 8]));
         round_trip(Event::CanRx(CanId::standard(0x7ff).remote(), &[]));
@@ -431,6 +506,15 @@ mod tests {
                 0x03
             ]
         );
+    }
+
+    #[test]
+    fn can_error_names() {
+        assert_eq!(CanError::BUS_OFF.name(), Some("bus-off"));
+        assert_eq!(CanError::OTHER.name(), Some("other"));
+        assert_eq!(CanError(0).name(), None);
+        assert_eq!(CanError(12).name(), None);
+        assert_eq!(CanError::BOARD.name(), None);
     }
 
     #[test]

@@ -1,12 +1,16 @@
 //! The update service: a firmware image, signed (Ed25519, over its SHA-512) with the key whose
 //! public half the firmware has built in.
 //!
-//! On TCP [`PORT`]: the device sends its [`Descriptor`](crate::device::Descriptor); the client
-//! sends a [`Header`] and the image; the device answers one line, `OK`, or `ERR` and why, and
-//! restarts into the new firmware after `OK`.
+//! On TCP [`PORT`]: the device sends its [`Descriptor`](crate::device::Descriptor), then the
+//! capacity of its update slot (u32: the bytes of the largest image it takes; from version 2 on);
+//! the client sends a [`Header`] and the image; the device answers one line, `OK`, or `ERR` and
+//! why, and restarts into the new firmware after `OK`.
 
 /// The TCP port of the update service.
 pub const PORT: u16 = 19022;
+
+/// The bytes of the slot capacity that follows the descriptor.
+pub const CAPACITY_LEN: usize = 4;
 
 /// What a [`Header`] starts with.
 pub const MAGIC: [u8; 4] = *b"UPKU";
@@ -60,7 +64,7 @@ mod tests {
         assert_eq!(Header::decode(&bytes), Some(header));
 
         let mut bytes = bytes;
-        bytes[..4].copy_from_slice(b"FJU1");
+        bytes[..4].copy_from_slice(b"UPKD");
         assert_eq!(Header::decode(&bytes), None);
     }
 }

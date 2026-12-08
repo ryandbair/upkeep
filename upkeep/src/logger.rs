@@ -51,36 +51,43 @@ pub async fn serve<T: Tcp>(tcp: &T, rx: &mut [u8], tx: &mut [u8]) {
     // A client that is gone without a word shows when sending stalls, or when another client
     // comes
     let timeout = Duration::from_secs(30);
-    tcp.serve("log", PORT, timeout, true, Buffers { rx, tx }, async |socket, peer| {
-        with_ring(Ring::align);
-        info!("log: client {} connected", peer);
-        crate::crash::log_status();
+    tcp.serve(
+        "log",
+        PORT,
+        timeout,
+        true,
+        Buffers { rx, tx },
+        async |socket, peer| {
+            with_ring(Ring::align);
+            info!("log: client {} connected", peer);
+            crate::crash::log_status();
 
-        let mut chunk = [0; 512];
-        loop {
-            // Wait for something to send, or for the client to go
-            let mut byte = [0];
-            let ready = poll_fn(|cx| {
-                with_ring(|ring| {
-                    if ring.len() > 0 {
-                        Poll::Ready(())
-                    } else {
-                        WAKER.register(cx.waker());
-                        Poll::Pending
-                    }
-                })
-            });
-            // Clients send nothing: this is the client closing the connection
-            if let Either::Second(_) = select(ready, socket.read(&mut byte)).await {
-                return (End::Abort, true);
-            }
+            let mut chunk = [0; 512];
+            loop {
+                // Wait for something to send, or for the client to go
+                let mut byte = [0];
+                let ready = poll_fn(|cx| {
+                    with_ring(|ring| {
+                        if ring.len() > 0 {
+                            Poll::Ready(())
+                        } else {
+                            WAKER.register(cx.waker());
+                            Poll::Pending
+                        }
+                    })
+                });
+                // Clients send nothing: this is the client closing the connection
+                if let Either::Second(_) = select(ready, socket.read(&mut byte)).await {
+                    return (End::Abort, true);
+                }
 
-            let len = with_ring(|ring| ring.pop(&mut chunk));
-            if socket.write_all(&chunk[..len]).await.is_err() {
-                return (End::Abort, true);
+                let len = with_ring(|ring| ring.pop(&mut chunk));
+                if socket.write_all(&chunk[..len]).await.is_err() {
+                    return (End::Abort, true);
+                }
             }
-        }
-    })
+        },
+    )
     .await
 }
 

@@ -13,8 +13,9 @@ use upkeep_wire::device::{self, Descriptor};
 
 use crate::boards::{self, Scheme, Spec};
 
-/// The protocol versions this tool speaks.
-pub const VERSIONS: RangeInclusive<u16> = upkeep_wire::VERSION..=upkeep_wire::VERSION;
+/// The protocol versions this tool speaks: version 1 for the devices that still run a firmware
+/// from before product keys.
+pub const VERSIONS: RangeInclusive<u16> = 1..=upkeep_wire::VERSION;
 
 pub struct Firmware {
     pub path: PathBuf,
@@ -45,14 +46,15 @@ impl Firmware {
             .and_then(|index| file.section_by_index(index).ok())
             .context("the descriptor is in no section of the ELF")?;
         let offset = (symbol.address() - section.address()) as usize;
-        let bytes = section
-            .data()?
-            .get(offset..offset + device::LEN)
-            .and_then(|bytes| bytes.try_into().ok())
-            .context("the descriptor is cut off in the ELF")?;
-        let descriptor =
-            Descriptor::decode(bytes).context("the descriptor in the ELF is damaged")?;
-        check_version(descriptor.version, &path.display().to_string())?;
+        let data = section.data()?.get(offset..).unwrap_or_default();
+        let damaged = || anyhow::anyhow!("the descriptor in {} is damaged", path.display());
+        let prefix = data.first_chunk().ok_or_else(damaged)?;
+        let version = Descriptor::version(prefix).ok_or_else(damaged)?;
+        check_version(version, &path.display().to_string())?;
+        let descriptor = device::len(version)
+            .and_then(|len| data.get(..len))
+            .and_then(Descriptor::decode)
+            .ok_or_else(damaged)?;
 
         let spec = board(&descriptor)?;
         let machine = file.elf_header().e_machine(file.endian());

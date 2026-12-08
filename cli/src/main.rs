@@ -8,14 +8,17 @@
 //! - `update`: sign a firmware build, and send it to the device, which swaps it in.
 //! - `log`: stream the log of the device, decoded with the firmware build that runs on it.
 //! - `capture`: watch the device's buses.
+//! - `pins`: give a firmware's workspace the dependency revisions and patches of upkeep.
 //!
-//! A firmware build says what it is (its board, its Matter product) with its descriptor, which
-//! the tool reads from the ELF; the device sends it too when a client connects, with the version
-//! of its protocols. The wire formats are those of `upkeep-wire`; the boards, `boards`.
+//! A firmware build says what it is (its board, its product, its Matter IDs) with its
+//! descriptor, which the tool reads from the ELF; the device sends it too when a client
+//! connects, with the version of its protocols. The wire formats are those of `upkeep-wire`;
+//! the boards, `boards`.
 
 mod boards;
 mod firmware;
 mod pairing;
+mod pins;
 mod provision;
 
 use std::fs;
@@ -75,8 +78,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Sign a firmware build and send it to the device. It must be a build for the same board
-    /// and product (vendor and product IDs) as the firmware the device runs.
+    /// Sign a firmware build and send it to the device. It must be a build of the same product
+    /// (its product key), for the same board, as the firmware the device runs, and fit the
+    /// device's update slot.
     Update {
         /// The device: IP address, or host name (`<MAC>.local`, from its log)
         host: String,
@@ -86,8 +90,8 @@ enum Command {
         /// Where `update.key` is
         #[arg(long, env = "UPKEEP_KEYS", default_value = "keys")]
         keys: PathBuf,
-        /// Send a build of another product (vendor and product IDs) than the device runs: when
-        /// the product changes its IDs
+        /// Send a build of another product than the device runs: when the product changes its
+        /// key
         #[arg(long)]
         force: bool,
     },
@@ -105,9 +109,10 @@ enum Command {
     /// Lines: the time (s since boot), the channel, and the event. Serial buses: `gap`, `rx XX`,
     /// `tx XX` (queued for sending), `framing XXX` and `parity XXX` (the raw bits of a bad
     /// character). CAN buses: `can-rx ID [N] XX …` and `can-tx …` (ID in hex: 3 digits standard,
-    /// 8 extended; `remote` for a remote frame), `can-error XXXXXXXX` (the controller's code).
-    /// Also `lost N` (records the device dropped). Save them for offline analysis by
-    /// redirecting.
+    /// 8 extended; `remote` for a remote frame), `can-error NAME` (`bus-off`, `no-ack`,
+    /// `invalid-frame`, `overrun`, `bit`, `stuff`, `crc`, `form`, `error-passive`,
+    /// `tx-timeout`, `other`; a board's own codes in hex). Also `lost N` (records the device
+    /// dropped). Save them for offline analysis by redirecting.
     Capture {
         /// The device: IP address, or host name (`<MAC>.local`, from its log)
         host: String,
@@ -118,6 +123,22 @@ enum Command {
         /// devices alone
         #[arg(long)]
         passive: bool,
+    },
+    /// Give a firmware's workspace upkeep's dependency pins: the revisions of the git
+    /// dependencies (Embassy, rs-matter, esp-hal, OpenThread) and the `[patch.crates-io]` that
+    /// upkeep is written for, from the `pins.toml` of the upkeep the workspace builds.
+    ///
+    /// Cargo only applies the patches of the workspace it builds, so the firmware's workspace
+    /// carries them; this writes them into its `Cargo.toml`, leaving the rest as it is: the
+    /// revisions of the git dependencies it declares, and the patches of the crates its
+    /// `Cargo.lock` has.
+    Pins {
+        /// The workspace: its directory
+        #[arg(default_value = ".")]
+        workspace: PathBuf,
+        /// Only check: fail if the workspace's pins are not upkeep's
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -141,6 +162,7 @@ fn main() -> Result<()> {
             channels,
             passive,
         } => capture(&host, &channels, passive),
+        Command::Pins { workspace, check } => pins::pins(&workspace, check),
     }
 }
 
@@ -191,6 +213,9 @@ fn write_private(path: &Path, seed: &[u8; 32]) -> Result<()> {
     Ok(fs::write(path, seed)?)
 }
 
+/// From what share of the device's update slot (%) an update says the slot is nearly full.
+const NEARLY_FULL: usize = 90;
+
 fn update(host: &str, firmware: &Firmware, keys: &Path, force: bool) -> Result<()> {
     let key_path = keys.join("update.key");
     let seed: [u8; 32] = fs::read(&key_path)
@@ -200,33 +225,57 @@ fn update(host: &str, firmware: &Firmware, keys: &Path, force: bool) -> Result<(
 
     let (mut device, running) =
         connect_service(host, update_wire::PORT).map_err(Unreachable::into_error)?;
-    let build = firmware.descriptor;
     ensure!(
-        running.board == build.board,
+        running.board == firmware.descriptor.board,
         "{host} is a {}, and {} a build for the {}",
         firmware::board(&running)?.name,
         firmware.path.display(),
         firmware.spec.name
     );
-    ensure!(
-        force || (running.vid, running.pid) == (build.vid, build.pid),
-        "{host} runs product {:04x}:{:04x}, and {} is a build of product {:04x}:{:04x}; \
-         --force sends it anyway",
-        running.vid,
-        running.pid,
-        firmware.path.display(),
-        build.vid,
-        build.pid
-    );
+    check_product(host, &running, firmware, force)?;
+    // How large an image the device takes (it says from version 2 on)
+    let capacity = if running.version >= 2 {
+        let mut bytes = [0; update_wire::CAPACITY_LEN];
+        device.set_read_timeout(Some(Duration::from_secs(10)))?;
+        device
+            .read_exact(&mut bytes)
+            .context("the device did not say how large its update slot is")?;
+        Some(u32::from_le_bytes(bytes) as usize)
+    } else {
+        None
+    };
 
     let image = firmware.image()?;
     let digest = Sha512::digest(&image);
     let signature = SigningKey::from_bytes(&seed).sign(&digest);
-    println!(
-        "Image: {} KiB, SHA-512 {}…",
-        image.len().div_ceil(1024),
-        hex(&digest[..8])
-    );
+    let kib = |bytes: usize| bytes.div_ceil(1024);
+    let digest = hex(&digest[..8]);
+    match capacity {
+        Some(capacity) => {
+            ensure!(
+                image.len() <= capacity,
+                "the image ({} KiB) does not fit the update slot of {host} ({} KiB): the \
+                 firmware must shrink",
+                kib(image.len()),
+                kib(capacity)
+            );
+            let share = image.len() * 100 / capacity;
+            println!(
+                "Image: {} KiB, {share} % of the {} KiB update slot, SHA-512 {digest}…",
+                kib(image.len()),
+                kib(capacity)
+            );
+            if share >= NEARLY_FULL {
+                eprintln!(
+                    "Warning: the update slot is nearly full: {} KiB left for the firmware to \
+                     grow. Make it smaller, or plan a larger slot (a new partition layout, \
+                     installed by wire).",
+                    (capacity - image.len()) / 1024
+                );
+            }
+        }
+        None => println!("Image: {} KiB, SHA-512 {digest}…", kib(image.len())),
+    }
 
     let header = update_wire::Header {
         len: image.len().try_into().context("the image is too large")?,
@@ -397,7 +446,10 @@ fn capture_line(header: &capture::Header, event: &Event) -> String {
         Event::Lost(count) => format!("{time}  - lost {count}"),
         Event::CanRx(id, data) => format!("{time} {channel:>2} can-rx {}", can_frame(id, data)),
         Event::CanTx(id, data) => format!("{time} {channel:>2} can-tx {}", can_frame(id, data)),
-        Event::CanError(code) => format!("{time} {channel:>2} can-error {code:08x}"),
+        Event::CanError(error) => match error.name() {
+            Some(name) => format!("{time} {channel:>2} can-error {name}"),
+            None => format!("{time} {channel:>2} can-error {:08x}", error.0),
+        },
         Event::Unknown { kind, payload } => {
             format!("{time} {channel:>2} unknown-{kind} {}", hex(payload))
         }
@@ -467,14 +519,20 @@ impl Unreachable {
 fn connect_service(host: &str, port: u16) -> Result<(TcpStream, Descriptor), Unreachable> {
     let mut stream = connect(host, port).map_err(Unreachable::Away)?;
     let mut bytes = [0; device::LEN];
+    let (prefix, _) = bytes
+        .split_first_chunk_mut::<{ device::PREFIX_LEN }>()
+        .unwrap();
     let read = stream
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .and_then(|()| stream.read_exact(&mut bytes));
+        .and_then(|()| stream.read_exact(prefix));
     let predates = || {
         anyhow::anyhow!(
             "{host} sent no descriptor: its firmware predates upkeep's protocol versions, so \
              install a newer one by wire"
         )
+    };
+    let away = |e: std::io::Error| {
+        Unreachable::Away(anyhow::Error::new(e).context(format!("{host} closed the connection")))
     };
     match read {
         Ok(()) => {}
@@ -482,18 +540,44 @@ fn connect_service(host: &str, port: u16) -> Result<(TcpStream, Descriptor), Unr
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
             return Err(Unreachable::Refused(predates()));
         }
-        Err(e) => {
-            return Err(Unreachable::Away(
-                anyhow::Error::new(e).context(format!("{host} closed the connection")),
-            ));
-        }
+        Err(e) => return Err(away(e)),
     }
-    let descriptor = Descriptor::decode(&bytes).ok_or_else(|| Unreachable::Refused(predates()))?;
-    firmware::check_version(descriptor.version, host).map_err(Unreachable::Refused)?;
+    let version = Descriptor::version(prefix).ok_or_else(|| Unreachable::Refused(predates()))?;
+    firmware::check_version(version, host).map_err(Unreachable::Refused)?;
+    // The rest of the descriptor of that version
+    let len = device::len(version).expect("the versions this tool speaks have a length");
+    stream
+        .read_exact(&mut bytes[device::PREFIX_LEN..len])
+        .map_err(away)?;
+    let descriptor = Descriptor::decode(&bytes[..len])
+        .ok_or_else(|| Unreachable::Refused(anyhow::anyhow!("{host} sent a damaged descriptor")))?;
     stream
         .set_read_timeout(None)
         .map_err(|e| Unreachable::Away(e.into()))?;
     Ok((stream, descriptor))
+}
+
+/// Whether `firmware` may replace what `running` runs on `host`: a build of the same product.
+fn check_product(host: &str, running: &Descriptor, firmware: &Firmware, force: bool) -> Result<()> {
+    let build = &firmware.descriptor;
+    let path = firmware.path.display();
+    match (running.product, build.product) {
+        (Some(runs), Some(built)) => ensure!(
+            force || runs == built,
+            "{host} runs {runs}, and {path} is a build of {built}; --force sends it anyway"
+        ),
+        // A firmware from before product keys: its Matter IDs are all it says of its product
+        _ => ensure!(
+            force || (running.vid, running.pid) == (build.vid, build.pid),
+            "{host} runs product {:04x}:{:04x}, and {path} is a build of product \
+             {:04x}:{:04x}; --force sends it anyway",
+            running.vid,
+            running.pid,
+            build.vid,
+            build.pid
+        ),
+    }
+    Ok(())
 }
 
 fn connect(host: &str, port: u16) -> Result<TcpStream> {
@@ -523,6 +607,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use upkeep_wire::capture::CanError;
 
     fn line(channel: u8, event: Event) -> String {
         let header = capture::Header {
@@ -534,7 +619,7 @@ mod tests {
         capture_line(&header, &event)
     }
 
-    /// The lines of serial buses are what `fujitsu-proto`'s `spy` example reads.
+    /// The lines are a format: decoders of a firmware's bus protocol read them.
     #[test]
     fn serial_lines() {
         assert_eq!(line(1, Event::Gap), "  812.402113  1 gap");
@@ -560,8 +645,12 @@ mod tests {
             "  812.402113  3 can-rx 007 remote"
         );
         assert_eq!(
-            line(3, Event::CanError(0x40)),
-            "  812.402113  3 can-error 00000040"
+            line(3, Event::CanError(CanError::BUS_OFF)),
+            "  812.402113  3 can-error bus-off"
+        );
+        assert_eq!(
+            line(3, Event::CanError(CanError(0x140))),
+            "  812.402113  3 can-error 00000140"
         );
         assert_eq!(
             line(

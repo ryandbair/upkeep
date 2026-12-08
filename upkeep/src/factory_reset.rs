@@ -1,5 +1,5 @@
-//! Factory reset: when a button is held for [`HOLD`] while the device runs, erase the Matter
-//! state (fabrics, Wi-Fi credentials) and restart, uncommissioned.
+//! Factory reset: when a button (or a jumper) is held for [`HOLD`] while the device runs, erase
+//! the Matter state (fabrics, Wi-Fi credentials) and restart, uncommissioned.
 
 use defmt::{info, warn};
 use embassy_futures::yield_now;
@@ -14,9 +14,8 @@ const POLL: Duration = Duration::from_millis(200);
 
 /// Erase `store` and restart once `held` has said so for [`HOLD`].
 ///
-/// `held` is polled every 200 ms. It is the firmware's to decide what counts: e.g. a jumper that
-/// was closed at boot should not, until it has been opened, or a jumper left on would erase the
-/// device at every power cut.
+/// `held` is polled every 200 ms. It is the firmware's to decide what counts: a button, or a
+/// [`Jumper`].
 pub async fn run<S: NorFlash>(mut held: impl FnMut() -> bool, mut store: S) -> ! {
     let mut held_since: Option<Instant> = None;
     let mut announced = 0;
@@ -61,4 +60,33 @@ pub async fn run<S: NorFlash>(mut held: impl FnMut() -> bool, mut store: S) -> !
 
     Timer::after_millis(100).await;
     crate::restart()
+}
+
+/// A jumper (or a button) to ground for the factory reset, which only counts once it has been
+/// open: a jumper left closed would erase the device at every power cut.
+pub struct Jumper<F> {
+    closed: F,
+    armed: bool,
+}
+
+impl<F: FnMut() -> bool> Jumper<F> {
+    /// The jumper that `closed` reads, named `name` (its pin) in the log, which says so if it
+    /// is closed now.
+    pub fn new(name: &'static str, mut closed: F) -> Self {
+        let armed = !closed();
+        if !armed {
+            warn!(
+                "factory reset: the {=str} jumper is closed; it counts once it has been opened",
+                name
+            );
+        }
+        Self { closed, armed }
+    }
+
+    /// Whether it is held: closed, having been open since boot.
+    pub fn held(&mut self) -> bool {
+        let closed = (self.closed)();
+        self.armed |= !closed;
+        self.armed && closed
+    }
 }

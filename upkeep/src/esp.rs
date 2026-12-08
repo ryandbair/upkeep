@@ -1,18 +1,96 @@
-//! The ESP32 platform (esp-hal): the internal flash, as the partitions of its partition table,
-//! and the RAM that the crash record keeps across restarts.
+//! The ESP32 platform (esp-hal): the RTC watchdog, why the chip reset, the internal flash as the
+//! partitions of its partition table, and the RAM that the crash record keeps across restarts.
 
 use defmt::error;
+use embassy_time::Duration;
 use embedded_storage_async::nor_flash::{
     ErrorType, MultiwriteNorFlash, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
 use esp_bootloader_esp_idf::partitions::{
     FlashStorage, PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table,
 };
+use esp_hal::peripherals::RTC_TIMER;
+use esp_hal::rtc_cntl::{Rtc, RwdtStage};
+#[cfg(feature = "esp32c6")]
+use rs_matter_embassy::matter::BootReason;
 
 /// Restart the device.
 pub(crate) fn restart() -> ! {
     esp_hal::system::software_reset()
 }
+
+/// The RTC watchdog, which resets the whole chip.
+pub struct Watchdog {
+    rtc: Rtc<'static>,
+    timeout: Duration,
+}
+
+impl Watchdog {
+    /// Start the RTC watchdog: the chip resets unless [`run`](Self::run) feeds it within
+    /// `timeout`.
+    pub fn start(rtc: RTC_TIMER<'static>, timeout: Duration) -> Self {
+        let mut rtc = Rtc::new(rtc);
+        let stage = esp_hal::time::Duration::from_millis(timeout.as_millis());
+        rtc.rwdt.set_timeout(RwdtStage::Stage0, stage);
+        rtc.rwdt.enable();
+        Self { rtc, timeout }
+    }
+
+    /// Keep it fed: [`watchdog::run`](crate::watchdog::run).
+    pub async fn run(mut self) -> ! {
+        crate::watchdog::run(self.timeout, || self.rtc.rwdt.feed()).await
+    }
+}
+
+/// Why the chip last reset, as esp-hal reads it.
+#[cfg(feature = "esp32c6")]
+#[derive(Clone, Copy)]
+pub struct Reset(Option<esp_hal::rtc_cntl::SocResetReason>);
+
+#[cfg(feature = "esp32c6")]
+impl Reset {
+    /// What the chip says.
+    pub fn read() -> Self {
+        Self(esp_hal::system::reset_reason())
+    }
+
+    /// Whether the RTC watchdog reset the chip: the firmware hung.
+    pub fn by_watchdog(self) -> bool {
+        use esp_hal::rtc_cntl::SocResetReason::*;
+        matches!(self.0, Some(CoreRtcWdt | Cpu0RtcWdt | SysRtcWdt))
+    }
+
+    /// Why the previous run ended, when the chip knows: for [`crash::init`](crate::crash::init).
+    pub fn restart(self) -> Option<&'static str> {
+        self.by_watchdog()
+            .then_some("by the watchdog: the firmware hung")
+    }
+
+    /// The boot reason as far as the chip knows: power-on, brown-out, or a reset request (a
+    /// restart of the firmware, the debug probe). For
+    /// [`diagnostics::boot_reason`](crate::diagnostics::boot_reason).
+    pub fn boot_reason(self) -> BootReason {
+        use esp_hal::rtc_cntl::SocResetReason::*;
+        match self.0 {
+            Some(ChipPowerOn) => BootReason::PowerOnReboot,
+            Some(SysBrownOut) => BootReason::BrownOutReset,
+            Some(CoreSw | Cpu0Sw | CoreUsbUart | CoreUsbJtag | Cpu0JtagCpu) => {
+                BootReason::SoftwareReset
+            }
+            _ => BootReason::Unspecified,
+        }
+    }
+}
+
+/// The application-defined partition type of upkeep's partition tables (`partitions.csv` of the
+/// templates), which `upkeep provision` looks for too.
+pub const PARTITION_TYPE: u8 = 0x40;
+
+/// The sub-type of the FACTORY partition: the commissioning data (`upkeep provision`).
+pub const FACTORY_PARTITION: u8 = 0x00;
+
+/// The sub-type of the MATTER partition: the Matter state.
+pub const MATTER_PARTITION: u8 = 0x01;
 
 /// The crash record: RTC fast memory, which a restart keeps and a power-on zeroes.
 ///
@@ -78,6 +156,27 @@ impl<'d> Flash<'d> {
                 None
             }
         }
+    }
+
+    /// The offset and size of the FACTORY partition.
+    ///
+    /// # Panics
+    ///
+    /// If the partition table has none: the device was flashed with another partition table
+    /// than upkeep's.
+    pub fn factory(&mut self) -> (u32, u32) {
+        let found = self.partition(PARTITION_TYPE, FACTORY_PARTITION);
+        defmt::unwrap!(found, "no factory partition: flash with partitions.csv")
+    }
+
+    /// The offset and size of the MATTER partition.
+    ///
+    /// # Panics
+    ///
+    /// As [`factory`](Self::factory).
+    pub fn matter(&mut self) -> (u32, u32) {
+        let found = self.partition(PARTITION_TYPE, MATTER_PARTITION);
+        defmt::unwrap!(found, "no matter partition: flash with partitions.csv")
     }
 }
 

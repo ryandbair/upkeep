@@ -26,7 +26,7 @@ use upkeep_wire::capture::{Queue, SUBSCRIPTION_LEN, Subscription};
 
 use crate::net::{Buffers, End, Tcp};
 
-pub use upkeep_wire::capture::{CanId, Event, PORT};
+pub use upkeep_wire::capture::{CanError, CanId, Event, PORT};
 
 /// The bytes of records kept while the client is slow; more are counted as lost.
 const QUEUE_LEN: usize = 6 * 1024;
@@ -58,56 +58,63 @@ pub fn passive(channel: u8) -> bool {
 /// Serve the capture on [`PORT`], to one client at a time: a new one takes over.
 pub async fn serve<T: Tcp>(tcp: &T, rx: &mut [u8], tx: &mut [u8]) {
     let timeout = Duration::from_secs(30);
-    tcp.serve("capture", PORT, timeout, true, Buffers { rx, tx }, async |socket, peer| {
-        // However the session ends: nobody watches, so stop recording, and let the firmware
-        // transmit again
-        let _unsubscribe = Unsubscribe;
+    tcp.serve(
+        "capture",
+        PORT,
+        timeout,
+        true,
+        Buffers { rx, tx },
+        async |socket, peer| {
+            // However the session ends: nobody watches, so stop recording, and let the firmware
+            // transmit again
+            let _unsubscribe = Unsubscribe;
 
-        if socket.write_all(crate::descriptor()).await.is_err() {
-            return (End::Abort, true);
-        }
-
-        let mut subscription = [0; SUBSCRIPTION_LEN];
-        let mut received = 0;
-        let mut chunk = [0; 512];
-        loop {
-            let ready = poll_fn(|cx| {
-                with_queue(|queue| {
-                    if queue.is_empty() {
-                        WAKER.register(cx.waker());
-                        Poll::Pending
-                    } else {
-                        Poll::Ready(())
-                    }
-                })
-            });
-            // Subscriptions; the end of the connection
-            match select(ready, socket.read(&mut subscription[received..])).await {
-                Either::First(()) => {
-                    let len = with_queue(|queue| queue.pop(&mut chunk));
-                    if socket.write_all(&chunk[..len]).await.is_err() {
-                        return (End::Abort, true);
-                    }
-                }
-                Either::Second(Ok(n)) if n > 0 => {
-                    received += n;
-                    if received == subscription.len() {
-                        received = 0;
-                        let Subscription { channels, passive } =
-                            Subscription::decode(&subscription);
-                        info!(
-                            "capture: {} watches channels {=u32:#x} (passive {=u32:#x})",
-                            peer, channels, passive
-                        );
-                        SUBSCRIBED.store(channels, Ordering::Relaxed);
-                        PASSIVE.store(passive, Ordering::Relaxed);
-                    }
-                }
-                // Closed, or failed
-                Either::Second(_) => return (End::Abort, true),
+            if socket.write_all(crate::descriptor()).await.is_err() {
+                return (End::Abort, true);
             }
-        }
-    })
+
+            let mut subscription = [0; SUBSCRIPTION_LEN];
+            let mut received = 0;
+            let mut chunk = [0; 512];
+            loop {
+                let ready = poll_fn(|cx| {
+                    with_queue(|queue| {
+                        if queue.is_empty() {
+                            WAKER.register(cx.waker());
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    })
+                });
+                // Subscriptions; the end of the connection
+                match select(ready, socket.read(&mut subscription[received..])).await {
+                    Either::First(()) => {
+                        let len = with_queue(|queue| queue.pop(&mut chunk));
+                        if socket.write_all(&chunk[..len]).await.is_err() {
+                            return (End::Abort, true);
+                        }
+                    }
+                    Either::Second(Ok(n)) if n > 0 => {
+                        received += n;
+                        if received == subscription.len() {
+                            received = 0;
+                            let Subscription { channels, passive } =
+                                Subscription::decode(&subscription);
+                            info!(
+                                "capture: {} watches channels {=u32:#x} (passive {=u32:#x})",
+                                peer, channels, passive
+                            );
+                            SUBSCRIBED.store(channels, Ordering::Relaxed);
+                            PASSIVE.store(passive, Ordering::Relaxed);
+                        }
+                    }
+                    // Closed, or failed
+                    Either::Second(_) => return (End::Abort, true),
+                }
+            }
+        },
+    )
     .await
 }
 

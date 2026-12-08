@@ -1,16 +1,18 @@
 # upkeep
 
 Upkeep of Embassy + rs-matter devices over the network, next to Matter, on Wi-Fi or Thread:
-the log, signed firmware updates that roll back when they fail, crash reports, factory reset,
-the device's own Matter pairing code, and a capture of the buses the device drives (serial or
-CAN). The firmware side is a `no_std` crate; the host side a command, `upkeep`.
+the log, signed firmware updates that roll back when they fail, crash reports, a watchdog,
+factory reset, the device's own Matter pairing code, and a capture of the buses the device
+drives (serial or CAN). The firmware side is a `no_std` crate; the host side a command,
+`upkeep`.
 
 | path | what |
 |---|---|
-| `upkeep/` | The firmware crate (`upkeep`): the `defmt` logger to RTT and to the network, updates (embassy-boot, or the OTA slots of the ESP-IDF bootloader), crash reports, factory reset, commissioning data, node diagnostics, the bus capture, and `Services`, the user task of the Matter stack that serves them over `embassy-net` or OpenThread. |
-| `cli/` | The host tool (package `upkeep-cli`, command `upkeep`): `keygen`, `provision`, `update`, `log`, `capture`. |
+| `upkeep/` | The firmware crate (`upkeep`): the `defmt` logger to RTT and to the network, updates (embassy-boot, or the OTA slots of the ESP-IDF bootloader), the watchdog, crash reports, factory reset, commissioning data, node diagnostics, the bus capture, and `Services`, the user task of the Matter stack that serves them over `embassy-net` or OpenThread. |
+| `cli/` | The host tool (package `upkeep-cli`, command `upkeep`): `keygen`, `provision`, `update`, `log`, `capture`, `pins`. |
 | `wire/` | `upkeep-wire`: the wire formats both sides share (`no_std`, host tested). |
 | `templates/` | What a firmware copies for its board: the RP2350 bootloader, linker scripts and flash layout; the ESP32-C6 partition table and `cargo run` runner. |
+| `pins.toml` | The revisions of Embassy, rs-matter, esp-hal and OpenThread that upkeep is written for, which every firmware's workspace carries (`upkeep pins`). |
 
 ## In a firmware
 
@@ -19,29 +21,63 @@ CAN). The firmware side is a `no_std` crate; the host side a command, `upkeep`.
 upkeep = { git = "…/upkeep", rev = "…", features = ["cortex-m", "embassy-boot", "capture"] }
 ```
 
-Features: the platform, `cortex-m` (RP2350) or `esp` (ESP32 chips, with esp-hal; the firmware
-picks the chip); the bootloader, `embassy-boot` (with `cortex-m`; with `esp` it is ESP-IDF's);
-`openthread` to serve over Thread too; `capture` for the bus capture.
+Features: the platform, `cortex-m` (RP2350) or `esp32c6` (with esp-hal); the bootloader,
+`embassy-boot` with `cortex-m` (on the ESP32 chips it is ESP-IDF's); `openthread` to serve over
+Thread too; `capture` for the bus capture.
 
-Copy the `[patch.crates-io]` section of this repository's `Cargo.toml`, and the git revisions
-of its `[workspace.dependencies]`, into the firmware's workspace: Cargo only applies the patches
-of the workspace it builds, and the firmware must build Embassy, rs-matter and esp-hal at the
-revisions `upkeep` is written for (its bootloader too, which must agree with `upkeep` on
-embassy-boot's update state). Patch what the firmware uses besides at the same revisions: its
-executor (`embassy-executor`, `embassy-time-queue-utils`; `esp-rtos` on the ESP32 chips).
+The workspace carries upkeep's pins: the git revisions of its dependencies, and the
+`[patch.crates-io]` to them, as Cargo only applies the patches of the workspace it builds. The
+host tool writes them, from the `pins.toml` of the upkeep the workspace builds, and checks
+them:
+
+```sh
+upkeep pins            # in the firmware's workspace: write them into its Cargo.toml
+upkeep pins --check    # fail if they are not upkeep's (CI, after a change of upkeep)
+```
+
+It gives the dependencies the workspace declares (`rs-matter-embassy`, `embassy-sync`, a
+bootloader's `embassy-boot-rp`) their pinned revision, and adds the patches of the crates its
+`Cargo.lock` has; the rest of the `Cargo.toml` stays as it is.
 
 The firmware says what it is, once:
 
 ```rust
-upkeep::device!(upkeep::Board::RP2350, DEV_DET.vid, DEV_DET.pid);
+upkeep::device!(upkeep::Board::RP2350, "acme-dehumidifier", DEV_DET.vid, DEV_DET.pid);
 ```
 
-its board, and the Matter vendor and product IDs it introduces itself with. `upkeep provision`
-puts them in the QR code, and `upkeep update` only sends a build of the same board and product
-to a device. Then the board glue: `upkeep::logger::init()` first, `upkeep::crash::init`, the
-watchdog, the shared flash, an `update::Updater` on the bootloader's `Slots`, the factory reset
-button, and `services::Services` as the user task of the Matter stack. A device with buses
-records them with `upkeep::capture::record`, one channel per bus.
+its board; its product key, a name (1 to 32 letters, digits, `-`, `_`, `.`) that every build of
+the product has, and no other product; and the Matter vendor and product IDs it introduces
+itself with, which `upkeep provision` puts in the QR code. `upkeep update` only sends a build of
+the same product and board to a device: the Matter IDs cannot tell products apart, since devices
+that are not certified all have the test ones (0xFFF1, 0x8001).
+
+Then the board glue, which is short:
+
+```rust
+upkeep::logger::init();                                   // first: the log
+let reset = upkeep::esp::Reset::read();                   // RP2350: the chip's watchdog
+upkeep::crash::init(BANNER, reset.restart());             // what ended the previous run
+let watchdog = upkeep::esp::Watchdog::start(p.RTC_TIMER, WATCHDOG_TIMEOUT);
+spawner.spawn(unwrap!(watchdog_task(watchdog)));         // watchdog.run(): feeds it, runs the trial
+
+let mut flash = upkeep::esp::Flash::new(p.FLASH);         // RP2350: the partitions of layout.x
+let (factory, matter) = (flash.factory(), flash.matter());
+let updater = UPDATER.init(Updater::new(EspOta::new(flash), UPDATE_KEY));
+let updated = updater.boot_state().await == Boot::Trial;
+
+let mut jumper = Jumper::new("MTDO", || mtdo.is_low());   // in the factory reset task
+upkeep::factory_reset::run(|| jumper.held() || boot.is_low(), matter_partition).await;
+
+let dev_comm = upkeep::commissioning::load(&mut factory_partition, RECORD.take()).await;
+let boot_reason = upkeep::diagnostics::boot_reason(updated, reset.by_watchdog(), reset.boot_reason());
+// …and `Services { updater }` as the user task of the Matter stack, next to
+// `upkeep::diagnostics::persist`.
+```
+
+On the RP2350 the firmware feeds embassy-rp's watchdog, which the bootloader started, with
+`upkeep::watchdog::run(timeout, || watchdog.feed(timeout))`, and maps the chip's reset reason to
+Matter's itself. A device with buses records them with `upkeep::capture::record`, one channel
+per bus; CAN errors are `CanError`s, whose codes are the same on every board.
 
 ### Boards
 
@@ -51,14 +87,17 @@ records them with `upkeep::capture::record`, one channel per bus.
 | `ESP32C6` | the ESP-IDF bootloader, partitions in its partition table; provisioned over the USB serial (espflash) | `templates/esp32c6/firmware`: `partitions.csv`, `run.sh` (the `cargo run` runner), `build.rs`, `.cargo/config.toml` |
 
 The layout keeps the partitions and symbols of the template (FACTORY, MATTER, and on the RP2350
-BOOTLOADER_STATE, ACTIVE, DFU and `__upkeep_crash`); their sizes are the firmware's. The RP2350
-bootloader's `FLASH_SIZE` must match the flash.
+BOOTLOADER_STATE, ACTIVE, DFU and `__upkeep_crash`); their sizes are the firmware's. The update
+slot (ACTIVE on the RP2350, each OTA slot on the ESP32-C6) bounds the firmware: on the RP2350
+the linker refuses a firmware that does not fit, and `upkeep update` refuses an image that does
+not fit the device's slot, and warns from 90 %. The layout of a device in use only changes by
+wire, so leave room. The RP2350 bootloader's `FLASH_SIZE` must match the flash.
 
 A new board is a new `Board` constant (`wire/src/device.rs`) and an entry in the host tool's
 registry (`cli/src/boards.rs`): another chip on a known scheme (another ESP32 with OTA slots,
-say) is only that, and templates; another scheme also needs its image and provisioning in the
-host tool, and in the firmware crate a platform feature (restart, panic handler, crash record)
-and an `update::Slots` for its bootloader.
+say) is only that, a chip feature, and templates; another scheme also needs its image and
+provisioning in the host tool, and in the firmware crate a platform feature (restart, panic
+handler, crash record) and an `update::Slots` for its bootloader.
 
 ## The host tool
 
@@ -88,11 +127,13 @@ which the border router publishes), and its addresses.
 - **`upkeep log HOST`**: the log, decoded with the ELF, from the recent history (16 KiB) on;
   reconnects across restarts. One client at a time. TCP 19021, which `defmt-print tcp` reads
   too.
-- **`upkeep update HOST`**: signs the build (Ed25519 over the SHA-512 of the image) and sends
-  it; the device writes it next to the running firmware, checks the signature, and restarts into
-  it. The new firmware runs on trial, and confirms itself once it is back on the network; if it
-  crashes, hangs, or does not get there within 5 minutes, the previous one comes back. TCP
-  19022.
+- **`upkeep update HOST`**: checks that the build is of the product and board the device runs,
+  and that it fits the device's update slot (it says how full the slot gets); signs it (Ed25519
+  over the SHA-512 of the image) and sends it. The device writes it next to the running
+  firmware, checks the signature, and restarts into it. The new firmware runs on trial, and
+  confirms itself once it is back on the network: its link up (the IPv6 link-local address is
+  all Matter needs; DHCPv4 is not), or attached to the Thread network. If it crashes, hangs, or
+  does not get there within 5 minutes, the previous one comes back. TCP 19022.
 - **`upkeep capture HOST --channels 1,2 [--passive]`**: the buses, one line per event, below
   any framing; `--passive` asks the firmware not to transmit on them meanwhile. TCP 19023.
 
@@ -103,9 +144,14 @@ which the border router publishes), and its addresses.
     813.020007  1 tx df
     813.100000  3 can-rx 18ff50e5 [8] 01 02 03 04 05 06 07 08
     813.100250  3 can-tx 123 [2] 00 ff
-    813.200000  3 can-error 00000040
+    813.200000  3 can-error no-ack
     813.300000  - lost 12
   ```
+
+  CAN errors are named: `bus-off`, `no-ack`, `invalid-frame`, `overrun`, `bit`, `stuff`, `crc`,
+  `form`, `error-passive`, `tx-timeout`, `other`; codes a board defines itself (from 0x100) show
+  in hex.
+- **`upkeep pins [WORKSPACE] [--check]`**: upkeep's pins, in a firmware's workspace (above).
 
 Crashes: a panic or a fault restarts the device, and the next boot (perhaps of the firmware an
 update rolled back to) logs what it was, as does every new log connection.
@@ -113,21 +159,26 @@ update rolled back to) logs what it was, as does every new log connection.
 ## Protocols
 
 The formats are in `upkeep-wire`. The update and capture services start every connection with
-the device's descriptor: magic `UPKD`, the protocol version, the board, the vendor and product
-IDs; the same bytes are the `UPKEEP_DEVICE` symbol of the ELF. The host tool checks the version
-before it says anything, and refuses devices that speak a version it does not. An update
-header starts with `UPKU`; the commissioning record with `UPKCOMM1`. Capture records carry
-their payload length, so clients skip kinds they do not know. A change to either protocol is a
-new `upkeep_wire::VERSION`, and a host tool that speaks the versions in use.
+the device's descriptor: magic `UPKD`, the protocol version, the board, the Matter vendor and
+product IDs, the product key; the same bytes are the `UPKEEP_DEVICE` symbol of the ELF. The
+update service follows it with the capacity of the update slot. The host tool checks the
+version before it says anything, and refuses devices that speak a version it does not. An
+update header starts with `UPKU`; the commissioning record with `UPKCOMM1`. Capture records
+carry their payload length, so clients skip kinds they do not know.
+
+A change to either protocol is a new `upkeep_wire::VERSION`, and a host tool that speaks the
+versions in use. Version 2 added the product key and the slot capacity; the host tool still
+speaks version 1, and checks the Matter IDs of a device that has no product key.
 
 ## Tests
 
-`cargo test` (the wire formats, the host tool). The firmware crate builds for a target, with
-the platform features a firmware would pick (its own, and rs-matter-embassy's):
+`cargo test` (the wire formats, the host tool, and that this workspace has its own pins). The
+firmware crate builds for a target, with the platform features a firmware would pick (its own,
+and rs-matter-embassy's):
 
 ```sh
 cargo check -p upkeep --target thumbv8m.main-none-eabihf --features \
     cortex-m,embassy-boot,capture,rs-matter-embassy/trouble,rs-matter-embassy/rp,rs-matter-embassy/rp235xa,rs-matter-embassy/rustcrypto
 ```
 
-For the ESP32 chips it builds in a firmware, which picks the chip.
+For the ESP32-C6 it builds in a firmware, whose esp-hal features it shares.

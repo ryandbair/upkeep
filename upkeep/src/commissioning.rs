@@ -4,8 +4,11 @@
 //! the QR code and the manual pairing code that `upkeep provision` hands out.
 //!
 //! The record is that of [`upkeep_wire::commissioning`], at the start of its own flash partition.
+//! A device that was not provisioned takes the Matter test passcode ([`load`]).
 
+use defmt::{info, warn};
 use embedded_storage_async::nor_flash::ReadNorFlash;
+use rs_matter_embassy::matter::dm::devices::test::TEST_DEV_COMM;
 use rs_matter_embassy::matter::pairing::{
     DevCommData, SPAKE2P_VERIFIER_SALT_LEN, SPAKE2P_VERIFIER_STR_LEN, VerifierCommData,
 };
@@ -16,12 +19,33 @@ pub use upkeep_wire::commissioning::LEN as RECORD_LEN;
 const _: () = assert!(SALT_MAX == SPAKE2P_VERIFIER_SALT_LEN);
 const _: () = assert!(VERIFIER_LEN == SPAKE2P_VERIFIER_STR_LEN);
 
-/// A record, as read from flash; [`read`] hands out commissioning data borrowed from it.
+/// A record, as read from flash; [`load`] hands out commissioning data borrowed from it.
 pub type Record = [u8; RECORD_LEN];
 
-/// Read the record at the start of `partition` into `record`: the commissioning data, or `None`
-/// if the device was not provisioned (or the record is damaged).
-pub async fn read<'a, F: ReadNorFlash>(
+/// The commissioning data of the device, from the record at the start of `partition` (read
+/// into `record`). A device that was not provisioned (or whose record is damaged) takes the
+/// Matter test passcode, 20202021, and says so in its log.
+pub async fn load<'a, F: ReadNorFlash>(
+    partition: &mut F,
+    record: &'a mut Record,
+) -> DevCommData<'a> {
+    match read(partition, record).await {
+        Some(dev_comm) => {
+            info!("commissioning: discriminator {}", dev_comm.discriminator());
+            dev_comm
+        }
+        None => {
+            warn!(
+                "commissioning: not provisioned (`upkeep provision`), so the test passcode \
+                 20202021 commissions this device"
+            );
+            TEST_DEV_COMM
+        }
+    }
+}
+
+/// The commissioning data of the record at the start of `partition`, if there is one.
+async fn read<'a, F: ReadNorFlash>(
     partition: &mut F,
     record: &'a mut Record,
 ) -> Option<DevCommData<'a>> {

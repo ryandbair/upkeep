@@ -8,10 +8,11 @@ use core::future::pending;
 
 use defmt::info;
 use embassy_futures::join::join4;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::mutex::Mutex;
+use embassy_futures::select::{Either, select};
 use embassy_net::iface::Iface;
 use embassy_net::wire::HardwareAddress;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use rs_matter_embassy::enet::EnetStackId;
 use rs_matter_embassy::matter::dm::clusters::gen_diag::NetifDiag;
 use rs_matter_embassy::matter::dm::networks::NetChangeNotif;
@@ -63,7 +64,11 @@ impl<S: Slots> UserTask for Services<S> {
         I: NetifDiag + NetChangeNotif,
     {
         let updater = self.updater;
-        if net_stack.run_native(EnetServices { updater }).await.is_none() {
+        if net_stack
+            .run_native(EnetServices { updater })
+            .await
+            .is_none()
+        {
             #[cfg(feature = "openthread")]
             net_stack.run_native(ot::OtServices { updater }).await;
         }
@@ -111,12 +116,21 @@ impl<'a, S: Slots> NativeTask<'a> for EnetServices<S> {
     type Output = ();
 
     async fn run(self, iface: Iface<'a>) {
-        serve(&Enet(iface.stack()), self.updater, announce(iface, self.updater)).await
+        serve(
+            &Enet(iface.stack()),
+            self.updater,
+            announce(iface, self.updater),
+        )
+        .await
     }
 }
 
 /// Log where the device can be reached whenever it gets on the network, and confirm a firmware
 /// on trial, which got there.
+///
+/// On the network is the link up: with the IPv6 link-local address that `embassy-net` gives it,
+/// which is all Matter needs, and on which the services answer. An address from DHCPv4 (or
+/// SLAAC) is logged when it comes; a network without one does not keep the device off it.
 async fn announce<S: Slots>(iface: Iface<'_>, updater: &Updater<S>) {
     // The mDNS responder of rs-matter-stack names the host after the MAC of the interface as it
     // keeps it: 8 bytes, a 6-byte MAC padded with zeroes
@@ -130,14 +144,30 @@ async fn announce<S: Slots>(iface: Iface<'_>, updater: &Updater<S>) {
     hex(&mac, &mut hostname);
 
     loop {
-        iface.wait_config_v4_up().await;
-        for addr in iface.ip_addrs() {
-            info!("On the network: {}", addr.cidr);
-        }
+        iface.wait_link_up().await;
+        log_addresses(&iface);
         log_ports(&hostname);
         updater.confirm().await;
 
-        iface.wait_config_v4_down().await;
+        // The addresses that come and go for as long as the link is up
+        loop {
+            let up = select(iface.wait_link_down(), iface.wait_config_up()).await;
+            if let Either::First(()) = up {
+                break;
+            }
+            log_addresses(&iface);
+            let down = select(iface.wait_link_down(), iface.wait_config_down()).await;
+            if let Either::First(()) = down {
+                break;
+            }
+        }
+    }
+}
+
+/// Log the addresses of `iface`.
+fn log_addresses(iface: &Iface<'_>) {
+    for addr in iface.ip_addrs() {
+        info!("On the network: {}", addr.cidr);
     }
 }
 

@@ -102,9 +102,7 @@ impl Slots for EspOta {
             }
             // The selected slot failed, so the bootloader started the other one
             Ok(OtaImageState::Aborted | OtaImageState::Invalid) => Boot::RolledBack,
-            Ok(OtaImageState::Valid | OtaImageState::Undefined) | Err(SlotError) => {
-                Boot::Confirmed
-            }
+            Ok(OtaImageState::Valid | OtaImageState::Undefined) | Err(SlotError) => Boot::Confirmed,
         }
     }
 

@@ -9,9 +9,12 @@ publish = false
 [features]
 ## The panic and hard fault handlers, and restarts, of Cortex-M chips (RP2350)
 cortex-m = ["dep:cortex-m", "dep:cortex-m-rt"]
-## The ESP32 chips, with esp-hal (the firmware picks the chip, on esp-hal and
-## esp-bootloader-esp-idf): restarts, panics and faults, the flash and its partition table, and
-## updates into the OTA slots of the ESP-IDF bootloader
+## The ESP32-C6, with esp-hal: the `esp` platform, and what upkeep knows of the chip (its reset
+## reasons)
+esp32c6 = ["esp", "esp-hal/esp32c6", "esp-bootloader-esp-idf/esp32c6"]
+## The ESP32 chips, with esp-hal, whatever the chip (a chip feature picks it): restarts, panics
+## and faults, the RTC watchdog, the flash and its partition table, and updates into the OTA
+## slots of the ESP-IDF bootloader
 esp = ["dep:esp-hal", "dep:esp-bootloader-esp-idf"]
 ## Updates swapped in by an embassy-boot bootloader
 embassy-boot = ["dep:embassy-boot"]
