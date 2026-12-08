@@ -1,7 +1,9 @@
 //! The bus capture service: a spy on the buses that the firmware drives, below any framing, so
-//! frames of unknown types or lengths, or garbled ones, show as they were. Serial buses record
-//! characters, idle gaps and character errors; CAN buses record frames and errors, whose codes
-//! ([`CanError`]) are the same on every board.
+//! frames of unknown types or lengths, or garbled ones, show as they were. Each kind of bus
+//! records the lowest level its firmware sees: serial buses ([`SerialEvent`]) every character,
+//! idle gaps, breaks and character errors; CAN buses ([`CanEvent`]) every frame, and the
+//! controller's errors, whose codes ([`CanError`]) are the same on every board. Protocols above
+//! those (LIN, a device's own frames) are for clients to decode.
 //!
 //! On TCP [`PORT`]: the device sends its [`Descriptor`](crate::device::Descriptor); the client
 //! sends its [`Subscription`], and again whenever it changes it; the device sends records, as its
@@ -25,8 +27,11 @@ pub const PORT: u16 = 19023;
 /// The bytes of a [`Header`].
 pub const HEADER_LEN: usize = 12;
 
-/// The most data bytes of a CAN frame (CAN FD).
-pub const MAX_CAN_DATA: usize = 64;
+mod can;
+mod serial;
+
+pub use can::{CanError, CanEvent, CanId, MAX_CAN_DATA};
+pub use serial::SerialEvent;
 
 /// The longest payload of the events of this version.
 pub const MAX_PAYLOAD: usize = 4 + MAX_CAN_DATA;
@@ -71,225 +76,83 @@ impl Subscription {
     }
 }
 
-/// The kinds of [`Event`], as they are on the wire.
+/// The kinds of [`Event`], as they are on the wire: one numbering for every kind of bus.
 pub mod kind {
-    pub const GAP: u8 = 0;
-    pub const RX: u8 = 1;
-    pub const FRAMING: u8 = 2;
-    pub const PARITY: u8 = 3;
-    pub const TX: u8 = 4;
+    pub const SERIAL_GAP: u8 = 0;
+    pub const SERIAL_RX: u8 = 1;
+    pub const SERIAL_FRAMING: u8 = 2;
+    pub const SERIAL_PARITY: u8 = 3;
+    pub const SERIAL_TX: u8 = 4;
     pub const LOST: u8 = 5;
     pub const CAN_RX: u8 = 6;
     pub const CAN_TX: u8 = 7;
     pub const CAN_ERROR: u8 = 8;
-}
-
-/// The identifier of a CAN frame, with its flags: on the wire, a u32 with the identifier in bits
-/// 0 to 28, [`CanId::EXTENDED`] and [`CanId::REMOTE`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CanId(pub u32);
-
-impl CanId {
-    /// The flag of a 29-bit identifier.
-    pub const EXTENDED: u32 = 1 << 31;
-    /// The flag of a remote frame.
-    pub const REMOTE: u32 = 1 << 30;
-
-    /// An 11-bit identifier.
-    pub const fn standard(id: u16) -> Self {
-        Self(id as u32 & 0x7ff)
-    }
-
-    /// A 29-bit identifier.
-    pub const fn extended(id: u32) -> Self {
-        Self(id & 0x1fff_ffff | Self::EXTENDED)
-    }
-
-    /// The same identifier, of a remote frame.
-    pub const fn remote(self) -> Self {
-        Self(self.0 | Self::REMOTE)
-    }
-
-    /// The identifier, without the flags.
-    pub const fn id(self) -> u32 {
-        self.0 & 0x1fff_ffff
-    }
-
-    pub const fn is_extended(self) -> bool {
-        self.0 & Self::EXTENDED != 0
-    }
-
-    pub const fn is_remote(self) -> bool {
-        self.0 & Self::REMOTE != 0
-    }
-}
-
-/// An error a CAN controller reported ([`Event::CanError`]). The codes are the same on every
-/// board, so that captures compare across boards; a board records those its controller can
-/// tell. They follow `embedded-can`'s `ErrorKind`, and the controller's states.
-///
-/// | code | [`name`](Self::name) | |
-/// |---|---|---|
-/// | 1 | `bus-off` | [`BUS_OFF`](Self::BUS_OFF) |
-/// | 2 | `no-ack` | [`NO_ACK`](Self::NO_ACK) |
-/// | 3 | `invalid-frame` | [`INVALID_FRAME`](Self::INVALID_FRAME) |
-/// | 4 | `overrun` | [`OVERRUN`](Self::OVERRUN) |
-/// | 5 | `bit` | [`BIT`](Self::BIT) |
-/// | 6 | `stuff` | [`STUFF`](Self::STUFF) |
-/// | 7 | `crc` | [`CRC`](Self::CRC) |
-/// | 8 | `form` | [`FORM`](Self::FORM) |
-/// | 9 | `error-passive` | [`ERROR_PASSIVE`](Self::ERROR_PASSIVE) |
-/// | 10 | `tx-timeout` | [`TX_TIMEOUT`](Self::TX_TIMEOUT) |
-/// | 11 | `other` | [`OTHER`](Self::OTHER) |
-///
-/// Codes from [`BOARD`](Self::BOARD) up are a board's own, for what none of these say; its
-/// firmware documents them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CanError(pub u32);
-
-impl CanError {
-    /// The controller went bus-off (too many errors): it takes no part in the bus until it has
-    /// recovered.
-    pub const BUS_OFF: Self = Self(1);
-    /// A frame the controller sent was not acknowledged: no other node at this bit rate, or a
-    /// wiring fault.
-    pub const NO_ACK: Self = Self(2);
-    /// A frame the controller would not send or take: an invalid identifier, length or DLC.
-    pub const INVALID_FRAME: Self = Self(3);
-    /// Received frames were lost: the controller's receive buffer was full.
-    pub const OVERRUN: Self = Self(4);
-    /// A bit error: the level the controller sent is not the level it read back.
-    pub const BIT: Self = Self(5);
-    /// A stuff error: more than 5 equal bits in a row.
-    pub const STUFF: Self = Self(6);
-    /// A frame with the wrong CRC.
-    pub const CRC: Self = Self(7);
-    /// A frame with a fixed-form field of the wrong level.
-    pub const FORM: Self = Self(8);
-    /// The controller's error counters passed 127: it no longer flags errors actively.
-    pub const ERROR_PASSIVE: Self = Self(9);
-    /// A frame to send did not go out in time (the bus is busy or broken), and was dropped.
-    pub const TX_TIMEOUT: Self = Self(10);
-    /// An error that the controller does not say more of.
-    pub const OTHER: Self = Self(11);
-    /// The first of the codes a board defines itself.
-    pub const BOARD: Self = Self(0x100);
-
-    /// The name of a code of the table above, as `upkeep capture` shows it; `None` for others.
-    pub fn name(self) -> Option<&'static str> {
-        const NAMES: [&str; 11] = [
-            "bus-off",
-            "no-ack",
-            "invalid-frame",
-            "overrun",
-            "bit",
-            "stuff",
-            "crc",
-            "form",
-            "error-passive",
-            "tx-timeout",
-            "other",
-        ];
-        let index = usize::try_from(self.0).ok()?.checked_sub(1)?;
-        NAMES.get(index).copied()
-    }
+    pub const SERIAL_BREAK: u8 = 9;
 }
 
 /// What happened on a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
-    /// A serial line went idle (the receiver's idle-gap detection).
-    Gap,
-    /// A character was received.
-    Rx(u8),
-    /// A character was received with a framing error (a low stop bit): the raw bits, if the
-    /// receiver has them.
-    Framing(u16),
-    /// A character was received with a parity error: the raw bits, if the receiver has them.
-    Parity(u16),
-    /// A character was queued for sending (it goes out within a few character times). It also
-    /// comes back as received, if the line echoes it.
-    Tx(u8),
+    /// On a serial bus.
+    Serial(SerialEvent),
+    /// On a CAN bus.
+    Can(CanEvent<'a>),
     /// Records the device dropped while the client was too slow: how many. On channel 0, where
     /// the dropped records were.
     Lost(u32),
-    /// A CAN frame was received: its identifier, and its data (none for a remote frame, whose
-    /// DLC is not recorded). Data beyond [`MAX_CAN_DATA`] bytes is not recorded.
-    CanRx(CanId, &'a [u8]),
-    /// A CAN frame was queued for sending.
-    CanTx(CanId, &'a [u8]),
-    /// The CAN controller reported an error.
-    CanError(CanError),
     /// An event of a kind this version does not know, or a payload that does not fit its kind.
     Unknown { kind: u8, payload: &'a [u8] },
+}
+
+impl From<SerialEvent> for Event<'_> {
+    fn from(event: SerialEvent) -> Self {
+        Self::Serial(event)
+    }
+}
+
+impl<'a> From<CanEvent<'a>> for Event<'a> {
+    fn from(event: CanEvent<'a>) -> Self {
+        Self::Can(event)
+    }
 }
 
 impl<'a> Event<'a> {
     /// The kind of the event, on the wire.
     pub fn kind(&self) -> u8 {
         match self {
-            Self::Gap => kind::GAP,
-            Self::Rx(_) => kind::RX,
-            Self::Framing(_) => kind::FRAMING,
-            Self::Parity(_) => kind::PARITY,
-            Self::Tx(_) => kind::TX,
+            Self::Serial(event) => event.kind(),
+            Self::Can(event) => event.kind(),
             Self::Lost(_) => kind::LOST,
-            Self::CanRx(..) => kind::CAN_RX,
-            Self::CanTx(..) => kind::CAN_TX,
-            Self::CanError(_) => kind::CAN_ERROR,
             Self::Unknown { kind, .. } => *kind,
         }
     }
 
     /// Write the payload of the event to `out`; returns how many bytes.
     pub fn encode_payload(&self, out: &mut [u8; MAX_PAYLOAD]) -> usize {
-        let mut put = |bytes: &[u8]| {
-            let len = bytes.len().min(MAX_PAYLOAD);
-            out[..len].copy_from_slice(&bytes[..len]);
-            len
-        };
-        match *self {
-            Self::Gap => 0,
-            Self::Rx(byte) | Self::Tx(byte) => put(&[byte]),
-            Self::Framing(raw) | Self::Parity(raw) => put(&raw.to_le_bytes()),
-            Self::Lost(count) | Self::CanError(CanError(count)) => put(&count.to_le_bytes()),
-            Self::CanRx(id, data) | Self::CanTx(id, data) => {
-                let data = &data[..data.len().min(MAX_CAN_DATA)];
-                out[..4].copy_from_slice(&id.0.to_le_bytes());
-                out[4..4 + data.len()].copy_from_slice(data);
-                4 + data.len()
+        match self {
+            Self::Serial(event) => event.encode_payload(out),
+            Self::Can(event) => event.encode_payload(out),
+            Self::Lost(count) => {
+                out[..4].copy_from_slice(&count.to_le_bytes());
+                4
             }
-            Self::Unknown { payload, .. } => put(payload),
+            Self::Unknown { payload, .. } => {
+                let len = payload.len().min(MAX_PAYLOAD);
+                out[..len].copy_from_slice(&payload[..len]);
+                len
+            }
         }
     }
 
     /// The event of `kind` with `payload`.
     pub fn decode(kind: u8, payload: &'a [u8]) -> Self {
         let event = match (kind, payload) {
-            (kind::GAP, []) => Some(Self::Gap),
-            (kind::RX, &[byte]) => Some(Self::Rx(byte)),
-            (kind::TX, &[byte]) => Some(Self::Tx(byte)),
-            (kind::FRAMING, &[r0, r1]) => Some(Self::Framing(u16::from_le_bytes([r0, r1]))),
-            (kind::PARITY, &[r0, r1]) => Some(Self::Parity(u16::from_le_bytes([r0, r1]))),
             (kind::LOST, &[c0, c1, c2, c3]) => {
                 Some(Self::Lost(u32::from_le_bytes([c0, c1, c2, c3])))
             }
-            (kind::CAN_ERROR, &[c0, c1, c2, c3]) => {
-                Some(Self::CanError(CanError(u32::from_le_bytes([
-                    c0, c1, c2, c3,
-                ]))))
-            }
-            (kind::CAN_RX | kind::CAN_TX, &[i0, i1, i2, i3, ref data @ ..])
-                if data.len() <= MAX_CAN_DATA =>
-            {
-                let id = CanId(u32::from_le_bytes([i0, i1, i2, i3]));
-                Some(if kind == kind::CAN_RX {
-                    Self::CanRx(id, data)
-                } else {
-                    Self::CanTx(id, data)
-                })
-            }
-            _ => None,
+            _ => SerialEvent::decode(kind, payload)
+                .map(Self::Serial)
+                .or_else(|| CanEvent::decode(kind, payload).map(Self::Can)),
         };
         event.unwrap_or(Self::Unknown { kind, payload })
     }
@@ -466,27 +329,30 @@ mod tests {
 
     #[test]
     fn events_round_trip() {
-        round_trip(Event::Gap);
-        round_trip(Event::Rx(0xde));
-        round_trip(Event::Tx(0x7e));
-        round_trip(Event::Framing(0x3a5));
-        round_trip(Event::Parity(0x1ff));
+        round_trip(SerialEvent::Gap.into());
+        round_trip(SerialEvent::Break.into());
+        round_trip(SerialEvent::Rx(0xde).into());
+        round_trip(SerialEvent::Tx(0x7e).into());
+        round_trip(SerialEvent::Framing(0x3a5).into());
+        round_trip(SerialEvent::Parity(0x1ff).into());
         round_trip(Event::Lost(70_000));
-        round_trip(Event::CanError(CanError::BUS_OFF));
-        round_trip(Event::CanError(CanError(0x8000_0001)));
-        round_trip(Event::CanRx(CanId::standard(0x123), &[1, 2, 3]));
-        round_trip(Event::CanTx(CanId::extended(0x18ff_50e5), &[0; 8]));
-        round_trip(Event::CanRx(CanId::standard(0x7ff).remote(), &[]));
-        round_trip(Event::CanRx(
-            CanId::extended(0x1fff_ffff),
-            &[0xaa; MAX_CAN_DATA],
-        ));
+        round_trip(CanEvent::Error(CanError::BUS_OFF).into());
+        round_trip(CanEvent::Error(CanError(0x8000_0001)).into());
+        round_trip(CanEvent::Rx(CanId::standard(0x123), &[1, 2, 3]).into());
+        round_trip(CanEvent::Tx(CanId::extended(0x18ff_50e5), &[0; 8]).into());
+        round_trip(CanEvent::Rx(CanId::standard(0x7ff).remote(), &[]).into());
+        round_trip(CanEvent::Rx(CanId::extended(0x1fff_ffff), &[0xaa; MAX_CAN_DATA]).into());
     }
 
     #[test]
     fn serial_records_keep_their_layout() {
         let mut record = [0; MAX_RECORD_LEN];
-        let len = encode(1_000_000, 2, &Event::Parity(0x3a5), &mut record);
+        let len = encode(
+            1_000_000,
+            2,
+            &SerialEvent::Parity(0x3a5).into(),
+            &mut record,
+        );
         assert_eq!(
             &record[..len],
             &[
@@ -499,36 +365,15 @@ mod tests {
                 0,
                 0,
                 2,
-                kind::PARITY,
+                kind::SERIAL_PARITY,
                 2,
                 0,
                 0xa5,
                 0x03
             ]
         );
-    }
-
-    #[test]
-    fn can_error_names() {
-        assert_eq!(CanError::BUS_OFF.name(), Some("bus-off"));
-        assert_eq!(CanError::OTHER.name(), Some("other"));
-        assert_eq!(CanError(0).name(), None);
-        assert_eq!(CanError(12).name(), None);
-        assert_eq!(CanError::BOARD.name(), None);
-    }
-
-    #[test]
-    fn can_ids() {
-        let id = CanId::extended(0x18ff_50e5).remote();
-        assert_eq!(
-            (id.id(), id.is_extended(), id.is_remote()),
-            (0x18ff_50e5, true, true)
-        );
-        let id = CanId::standard(0xfff);
-        assert_eq!(
-            (id.id(), id.is_extended(), id.is_remote()),
-            (0x7ff, false, false)
-        );
+        let len = encode(0, 1, &SerialEvent::Break.into(), &mut record);
+        assert_eq!(&record[8..len], &[1, kind::SERIAL_BREAK, 0, 0]);
     }
 
     #[test]
@@ -541,10 +386,17 @@ mod tests {
             }
         );
         assert_eq!(
-            Event::decode(kind::RX, &[1, 2]),
+            Event::decode(kind::SERIAL_RX, &[1, 2]),
             Event::Unknown {
-                kind: kind::RX,
+                kind: kind::SERIAL_RX,
                 payload: &[1, 2]
+            }
+        );
+        assert_eq!(
+            Event::decode(kind::SERIAL_BREAK, &[0]),
+            Event::Unknown {
+                kind: kind::SERIAL_BREAK,
+                payload: &[0]
             }
         );
         assert_eq!(
@@ -560,7 +412,8 @@ mod tests {
     fn can_data_beyond_can_fd_is_cut() {
         let data = [5; MAX_CAN_DATA + 10];
         let mut record = [0; MAX_RECORD_LEN];
-        let len = encode(0, 1, &Event::CanTx(CanId::standard(1), &data), &mut record);
+        let event = CanEvent::Tx(CanId::standard(1), &data).into();
+        let len = encode(0, 1, &event, &mut record);
         assert_eq!(len, MAX_RECORD_LEN);
     }
 
@@ -595,10 +448,10 @@ mod tests {
                 queue.push(
                     u64::from(i),
                     1,
-                    &Event::CanRx(CanId::standard(u16::from(i)), &[i; 5]),
+                    &CanEvent::Rx(CanId::standard(u16::from(i)), &[i; 5]).into(),
                 );
             } else {
-                queue.push(u64::from(i), 2, &Event::Rx(i));
+                queue.push(u64::from(i), 2, &SerialEvent::Rx(i).into());
             }
             // Drain a little at a time, so the ring keeps wrapping
             for _ in 0..3 {
@@ -620,7 +473,7 @@ mod tests {
                 assert_eq!((channel, kind), (1, kind::CAN_RX));
                 assert_eq!(&payload[4..], &[i; 5]);
             } else {
-                assert_eq!((channel, kind, payload), (2, kind::RX, std::vec![i]));
+                assert_eq!((channel, kind, payload), (2, kind::SERIAL_RX, std::vec![i]));
             }
         }
     }
@@ -632,7 +485,7 @@ mod tests {
         // Room for 4 records of 13 bytes
         let mut queue = Queue::<52>::new();
         for i in 0..7u8 {
-            queue.push(u64::from(i), 1, &Event::Rx(i));
+            queue.push(u64::from(i), 1, &SerialEvent::Rx(i).into());
         }
         assert_eq!(queue.len(), 52);
 
@@ -641,10 +494,10 @@ mod tests {
         let n = queue.pop(&mut out[..26]);
         drained.extend_from_slice(&out[..n]);
         // Room for this record (13 bytes), but not with the lost record (16) first: lost too
-        queue.push(7, 1, &Event::Rx(7));
+        queue.push(7, 1, &SerialEvent::Rx(7).into());
         let n = queue.pop(&mut out[..13]);
         drained.extend_from_slice(&out[..n]);
-        queue.push(8, 1, &Event::Rx(8));
+        queue.push(8, 1, &SerialEvent::Rx(8).into());
         while !queue.is_empty() {
             let n = queue.pop(&mut out);
             drained.extend_from_slice(&out[..n]);
@@ -665,12 +518,12 @@ mod tests {
         assert_eq!(
             events,
             [
-                (0, 1, kind::RX, std::vec![0]),
-                (1, 1, kind::RX, std::vec![1]),
-                (2, 1, kind::RX, std::vec![2]),
-                (3, 1, kind::RX, std::vec![3]),
+                (0, 1, kind::SERIAL_RX, std::vec![0]),
+                (1, 1, kind::SERIAL_RX, std::vec![1]),
+                (2, 1, kind::SERIAL_RX, std::vec![2]),
+                (3, 1, kind::SERIAL_RX, std::vec![3]),
                 (8, 0, kind::LOST, 4u32.to_le_bytes().to_vec()),
-                (8, 1, kind::RX, std::vec![8]),
+                (8, 1, kind::SERIAL_RX, std::vec![8]),
             ]
         );
     }
@@ -678,12 +531,15 @@ mod tests {
     #[test]
     fn clear_forgets_the_losses() {
         let mut queue = Queue::<13>::new();
-        queue.push(0, 1, &Event::Rx(0));
-        queue.push(1, 1, &Event::Rx(1));
+        queue.push(0, 1, &SerialEvent::Rx(0).into());
+        queue.push(1, 1, &SerialEvent::Rx(1).into());
         queue.clear();
-        queue.push(2, 1, &Event::Rx(2));
+        queue.push(2, 1, &SerialEvent::Rx(2).into());
         let mut out = [0; 32];
         let n = queue.pop(&mut out);
-        assert_eq!(decode_all(&out[..n]), [(2, 1, kind::RX, std::vec![2])]);
+        assert_eq!(
+            decode_all(&out[..n]),
+            [(2, 1, kind::SERIAL_RX, std::vec![2])]
+        );
     }
 }

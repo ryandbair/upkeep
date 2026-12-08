@@ -34,7 +34,7 @@ use defmt_decoder::{DecodeError, Locations, Table};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha512};
 use socket2::{SockRef, TcpKeepalive};
-use upkeep_wire::capture::{self, CanId, Event, Subscription};
+use upkeep_wire::capture::{self, CanEvent, CanId, Event, SerialEvent, Subscription};
 use upkeep_wire::device::{self, Descriptor};
 use upkeep_wire::{log as log_wire, update as update_wire};
 
@@ -106,13 +106,13 @@ enum Command {
     /// Watch the traffic of the device's buses, live, one line per event, below any framing;
     /// reconnects across restarts (Ctrl-C to stop)
     ///
-    /// Lines: the time (s since boot), the channel, and the event. Serial buses: `gap`, `rx XX`,
-    /// `tx XX` (queued for sending), `framing XXX` and `parity XXX` (the raw bits of a bad
-    /// character). CAN buses: `can-rx ID [N] XX …` and `can-tx …` (ID in hex: 3 digits standard,
-    /// 8 extended; `remote` for a remote frame), `can-error NAME` (`bus-off`, `no-ack`,
-    /// `invalid-frame`, `overrun`, `bit`, `stuff`, `crc`, `form`, `error-passive`,
-    /// `tx-timeout`, `other`; a board's own codes in hex). Also `lost N` (records the device
-    /// dropped). Save them for offline analysis by redirecting.
+    /// Lines: the time (s since boot), the channel, and the event. Serial buses: `gap`, `break`,
+    /// `rx XX`, `tx XX` (queued for sending), `framing XXX` and `parity XXX` (the raw bits of a
+    /// bad character; 0 where the receiver does not tell them). CAN buses: `can-rx ID [N] XX …`
+    /// and `can-tx …` (ID in hex: 3 digits standard, 8 extended; `remote` for a remote frame),
+    /// `can-error NAME` (`bus-off`, `no-ack`, `invalid-frame`, `overrun`, `bit`, `stuff`, `crc`,
+    /// `form`, `error-passive`, `tx-timeout`, `other`; a board's own codes in hex). Also `lost N`
+    /// (records the device dropped). Save them for offline analysis by redirecting.
     Capture {
         /// The device: IP address, or host name (`<MAC>.local`, from its log)
         host: String,
@@ -438,18 +438,23 @@ fn capture_line(header: &capture::Header, event: &Event) -> String {
     let time = format!("{:>5}.{:06}", micros / 1_000_000, micros % 1_000_000);
     let channel = header.channel;
     match *event {
-        Event::Gap => format!("{time} {channel:>2} gap"),
-        Event::Rx(byte) => format!("{time} {channel:>2} rx {byte:02x}"),
-        Event::Tx(byte) => format!("{time} {channel:>2} tx {byte:02x}"),
-        Event::Framing(raw) => format!("{time} {channel:>2} framing {raw:03x}"),
-        Event::Parity(raw) => format!("{time} {channel:>2} parity {raw:03x}"),
-        Event::Lost(count) => format!("{time}  - lost {count}"),
-        Event::CanRx(id, data) => format!("{time} {channel:>2} can-rx {}", can_frame(id, data)),
-        Event::CanTx(id, data) => format!("{time} {channel:>2} can-tx {}", can_frame(id, data)),
-        Event::CanError(error) => match error.name() {
-            Some(name) => format!("{time} {channel:>2} can-error {name}"),
-            None => format!("{time} {channel:>2} can-error {:08x}", error.0),
+        Event::Serial(event) => match event {
+            SerialEvent::Gap => format!("{time} {channel:>2} gap"),
+            SerialEvent::Break => format!("{time} {channel:>2} break"),
+            SerialEvent::Rx(byte) => format!("{time} {channel:>2} rx {byte:02x}"),
+            SerialEvent::Tx(byte) => format!("{time} {channel:>2} tx {byte:02x}"),
+            SerialEvent::Framing(raw) => format!("{time} {channel:>2} framing {raw:03x}"),
+            SerialEvent::Parity(raw) => format!("{time} {channel:>2} parity {raw:03x}"),
         },
+        Event::Can(event) => match event {
+            CanEvent::Rx(id, data) => format!("{time} {channel:>2} can-rx {}", can_frame(id, data)),
+            CanEvent::Tx(id, data) => format!("{time} {channel:>2} can-tx {}", can_frame(id, data)),
+            CanEvent::Error(error) => match error.name() {
+                Some(name) => format!("{time} {channel:>2} can-error {name}"),
+                None => format!("{time} {channel:>2} can-error {:08x}", error.0),
+            },
+        },
+        Event::Lost(count) => format!("{time}  - lost {count}"),
         Event::Unknown { kind, payload } => {
             format!("{time} {channel:>2} unknown-{kind} {}", hex(payload))
         }
@@ -609,6 +614,14 @@ mod tests {
     use super::*;
     use upkeep_wire::capture::CanError;
 
+    fn serial(channel: u8, event: SerialEvent) -> String {
+        line(channel, event.into())
+    }
+
+    fn can(event: CanEvent) -> String {
+        line(3, event.into())
+    }
+
     fn line(channel: u8, event: Event) -> String {
         let header = capture::Header {
             time_us: 812_402_113,
@@ -622,34 +635,41 @@ mod tests {
     /// The lines are a format: decoders of a firmware's bus protocol read them.
     #[test]
     fn serial_lines() {
-        assert_eq!(line(1, Event::Gap), "  812.402113  1 gap");
-        assert_eq!(line(1, Event::Rx(0xde)), "  812.402113  1 rx de");
-        assert_eq!(line(2, Event::Tx(0x0f)), "  812.402113  2 tx 0f");
-        assert_eq!(line(1, Event::Parity(0x3a5)), "  812.402113  1 parity 3a5");
-        assert_eq!(line(1, Event::Framing(0x2)), "  812.402113  1 framing 002");
+        assert_eq!(serial(1, SerialEvent::Gap), "  812.402113  1 gap");
+        assert_eq!(serial(1, SerialEvent::Break), "  812.402113  1 break");
+        assert_eq!(serial(1, SerialEvent::Rx(0xde)), "  812.402113  1 rx de");
+        assert_eq!(serial(2, SerialEvent::Tx(0x0f)), "  812.402113  2 tx 0f");
+        assert_eq!(
+            serial(1, SerialEvent::Parity(0x3a5)),
+            "  812.402113  1 parity 3a5"
+        );
+        assert_eq!(
+            serial(1, SerialEvent::Framing(0x2)),
+            "  812.402113  1 framing 002"
+        );
         assert_eq!(line(0, Event::Lost(3)), "  812.402113  - lost 3");
     }
 
     #[test]
     fn can_lines() {
         assert_eq!(
-            line(3, Event::CanRx(CanId::standard(0x123), &[1, 0xab])),
+            can(CanEvent::Rx(CanId::standard(0x123), &[1, 0xab])),
             "  812.402113  3 can-rx 123 [2] 01 ab"
         );
         assert_eq!(
-            line(3, Event::CanTx(CanId::extended(0x18ff50e5), &[])),
+            can(CanEvent::Tx(CanId::extended(0x18ff50e5), &[])),
             "  812.402113  3 can-tx 18ff50e5 [0]"
         );
         assert_eq!(
-            line(3, Event::CanRx(CanId::standard(0x7).remote(), &[])),
+            can(CanEvent::Rx(CanId::standard(0x7).remote(), &[])),
             "  812.402113  3 can-rx 007 remote"
         );
         assert_eq!(
-            line(3, Event::CanError(CanError::BUS_OFF)),
+            can(CanEvent::Error(CanError::BUS_OFF)),
             "  812.402113  3 can-error bus-off"
         );
         assert_eq!(
-            line(3, Event::CanError(CanError(0x140))),
+            can(CanEvent::Error(CanError(0x140))),
             "  812.402113  3 can-error 00000140"
         );
         assert_eq!(

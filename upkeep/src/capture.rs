@@ -3,10 +3,11 @@
 //! and the records are those of [`upkeep_wire::capture`].
 //!
 //! The firmware calls [`record`] for what happens on its buses, on its channels (1 to 32, e.g.
-//! one per bus): on a serial bus every character it receives (errors and idle gaps included) and
-//! every character it sends; on a CAN bus every frame and error. This is below any framing, so
-//! frames of unknown types or lengths, or garbled ones, show as they were. Recording costs
-//! nothing until a client subscribes to the channel.
+//! one per bus), at the lowest level it sees: on a serial bus ([`SerialEvent`]) every character
+//! it receives (errors, breaks and idle gaps included) and every character it sends; on a CAN bus
+//! ([`CanEvent`]) every frame and error. This is below any framing, so frames of unknown types
+//! or lengths, or garbled ones, show as they were. Recording costs nothing until a client
+//! subscribes to the channel.
 //!
 //! A client can also ask for its channels to be **passive** ([`passive`]): the firmware is then
 //! expected not to transmit on them, so that the capture shows the other devices alone. Passive
@@ -26,7 +27,7 @@ use upkeep_wire::capture::{Queue, SUBSCRIPTION_LEN, Subscription};
 
 use crate::net::{Buffers, End, Tcp};
 
-pub use upkeep_wire::capture::{CanError, CanId, Event, PORT};
+pub use upkeep_wire::capture::{CanError, CanEvent, CanId, Event, PORT, SerialEvent};
 
 /// The bytes of records kept while the client is slow; more are counted as lost.
 const QUEUE_LEN: usize = 6 * 1024;
@@ -39,14 +40,15 @@ static PASSIVE: AtomicU32 = AtomicU32::new(0);
 
 static WAKER: AtomicWaker = AtomicWaker::new();
 
-/// Record `event` on `channel` (1 to 32), if a client is watching it.
-pub fn record(channel: u8, event: Event) {
+/// Record `event` (a [`SerialEvent`], a [`CanEvent`]) on `channel` (1 to 32), if a client is
+/// watching it.
+pub fn record<'a>(channel: u8, event: impl Into<Event<'a>>) {
     if SUBSCRIBED.load(Ordering::Relaxed) & Subscription::bit(channel) == 0 {
         return;
     }
 
     let now = Instant::now().as_micros();
-    with_queue(|queue| queue.push(now, channel, &event));
+    with_queue(|queue| queue.push(now, channel, &event.into()));
     WAKER.wake();
 }
 

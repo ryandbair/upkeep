@@ -77,7 +77,10 @@ let boot_reason = upkeep::diagnostics::boot_reason(updated, reset.by_watchdog(),
 On the RP2350 the firmware feeds embassy-rp's watchdog, which the bootloader started, with
 `upkeep::watchdog::run(timeout, || watchdog.feed(timeout))`, and maps the chip's reset reason to
 Matter's itself. A device with buses records them with `upkeep::capture::record`, one channel
-per bus; CAN errors are `CanError`s, whose codes are the same on every board.
+per bus, at the lowest level its firmware sees: a serial bus its characters (`SerialEvent`:
+breaks, gaps and character errors too), a CAN bus its frames (`CanEvent`), whose errors are
+`CanError`s, with the same codes on every board. Protocols above those (LIN, a device's own
+frames) are for decoders of the capture.
 
 ### Boards
 
@@ -141,6 +144,7 @@ which the border router publishes), and its addresses.
     812.402113  1 gap
     812.424087  1 rx de
     812.531560  1 parity 3a5
+    812.600000  1 break
     813.020007  1 tx df
     813.100000  3 can-rx 18ff50e5 [8] 01 02 03 04 05 06 07 08
     813.100250  3 can-tx 123 [2] 00 ff
@@ -148,6 +152,8 @@ which the border router publishes), and its addresses.
     813.300000  - lost 12
   ```
 
+  Serial buses: `framing` and `parity` show the raw bits of the bad character (0 where the
+  receiver does not tell them); a character of all zero bits, stop bit included, is a `break`.
   CAN errors are named: `bus-off`, `no-ack`, `invalid-frame`, `overrun`, `bit`, `stuff`, `crc`,
   `form`, `error-passive`, `tx-timeout`, `other`; codes a board defines itself (from 0x100) show
   in hex.
