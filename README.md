@@ -90,7 +90,8 @@ frames) are for decoders of the capture.
 | `ESP32C6` | the ESP-IDF bootloader, partitions in its partition table; provisioned over the USB serial (espflash) | `templates/esp32c6/firmware`: `partitions.csv`, `run.sh` (the `cargo run` runner), `build.rs`, `.cargo/config.toml` |
 
 The layout keeps the partitions and symbols of the template (FACTORY, MATTER, and on the RP2350
-BOOTLOADER_STATE, ACTIVE, DFU and `__upkeep_crash`); their sizes are the firmware's. The update
+BOOTLOADER_STATE, ACTIVE, DFU, `__upkeep_crash` and `__upkeep_image_len`, the end of the image,
+which the firmware hashes to tell what it runs); their sizes are the firmware's. The update
 slot (ACTIVE on the RP2350, each OTA slot on the ESP32-C6) bounds the firmware: on the RP2350
 the linker refuses a firmware that does not fit, and `upkeep update` refuses an image that does
 not fit the device's slot, and warns from 90 %. The layout of a device in use only changes by
@@ -132,11 +133,19 @@ which the border router publishes), and its addresses.
   too.
 - **`upkeep update HOST`**: checks that the build is of the product and board the device runs,
   and that it fits the device's update slot (it says how full the slot gets); signs it (Ed25519
-  over the SHA-512 of the image) and sends it. The device writes it next to the running
-  firmware, checks the signature, and restarts into it. The new firmware runs on trial, and
-  confirms itself once it is back on the network: its link up (the IPv6 link-local address is
-  all Matter needs; DHCPv4 is not), or attached to the Thread network. If it crashes, hangs, or
-  does not get there within 5 minutes, the previous one comes back. TCP 19022.
+  over the SHA-512 of the image) and sends it, compressed (deflate): as a delta (bsdiff) from the
+  image the device runs, when it has that image and the delta is smaller, else whole. A small
+  change to a firmware makes a delta of 1 to 3 % of the image, where the whole image compresses
+  to about 65 %. The device applies it as it arrives, next to the running firmware, checks the
+  signature of the result, and restarts into it. The new firmware runs on trial, and confirms
+  itself once it is back on the network: its link up (the IPv6 link-local address is all Matter
+  needs; DHCPv4 is not), or attached to the Thread network. If it crashes, hangs, or does not
+  get there within 5 minutes, the previous one comes back. TCP 19022.
+
+  The tool keeps every image it sends, by the ID the device reports of the one it runs, in
+  `~/.local/share/upkeep/images` (`UPKEEP_IMAGES`, `--images`): a device it never updated (one
+  flashed by wire) gets the whole image, unless `--base ELF` gives the build it runs. `--full`
+  sends the whole image anyway.
 - **`upkeep capture HOST --channels 1,2 [--passive]`**: the buses, one line per event, below
   any framing; `--passive` asks the firmware not to transmit on them meanwhile. TCP 19023.
 
@@ -167,14 +176,19 @@ update rolled back to) logs what it was, as does every new log connection.
 The formats are in `upkeep-wire`. The update and capture services start every connection with
 the device's descriptor: magic `UPKD`, the protocol version, the board, the Matter vendor and
 product IDs, the product key; the same bytes are the `UPKEEP_DEVICE` symbol of the ELF. The
-update service follows it with the capacity of the update slot. The host tool checks the
-version before it says anything, and refuses devices that speak a version it does not. An
-update header starts with `UPKU`; the commissioning record with `UPKCOMM1`. Capture records
+update service follows it with the capacity of the update slot, and what the device runs: the
+length and ID of its image (an ESP app image's appended SHA-256; else the start of the image's
+SHA-512, which the device hashes once per boot). The host tool checks the version before it
+says anything, and refuses devices that speak a version it does not. An update header starts
+with `UPKU`, and says what its payload is: the image, raw deflate, or a bsdiff delta from the
+running image, raw deflate; deflate with a 4 KiB window, which is what the device's decoder
+(14.5 KiB of RAM) looks back. The commissioning record starts with `UPKCOMM1`. Capture records
 carry their payload length, so clients skip kinds they do not know.
 
 A change to either protocol is a new `upkeep_wire::VERSION`, and a host tool that speaks the
-versions in use. Version 2 added the product key and the slot capacity; the host tool still
-speaks version 1, and checks the Matter IDs of a device that has no product key.
+versions in use. Version 2 added the product key and the slot capacity, version 3 what the
+device runs and the compressed payloads; the host tool still speaks versions 1 and 2 (the image
+as it is), and checks the Matter IDs of a device that has no product key.
 
 ## Tests
 

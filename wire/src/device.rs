@@ -41,7 +41,7 @@ pub const SYMBOL: &str = "UPKEEP_DEVICE";
 pub const fn len(version: u16) -> Option<usize> {
     match version {
         1 => Some(PREFIX_LEN),
-        2 => Some(LEN),
+        2 | 3 => Some(LEN),
         _ => None,
     }
 }
@@ -221,10 +221,10 @@ mod tests {
         let descriptor = Descriptor::new(Board::ESP32C6, PRODUCT, 0xfff1, 0x8001);
         let bytes = descriptor.encode();
         assert_eq!(&bytes[..4], b"UPKD");
-        assert_eq!(&bytes[4..12], &[2, 0, 2, 0, 0xf1, 0xff, 0x01, 0x80]);
+        assert_eq!(&bytes[4..12], &[3, 0, 2, 0, 0xf1, 0xff, 0x01, 0x80]);
         assert_eq!(&bytes[12..29], b"acme-dehumidifier");
         assert!(bytes[29..].iter().all(|&b| b == 0));
-        assert_eq!(Descriptor::version(bytes.first_chunk().unwrap()), Some(2));
+        assert_eq!(Descriptor::version(bytes.first_chunk().unwrap()), Some(3));
         assert_eq!(Descriptor::decode(&bytes), Some(descriptor));
         assert_eq!(descriptor.product.unwrap().as_str(), "acme-dehumidifier");
     }

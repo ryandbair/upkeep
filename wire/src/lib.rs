@@ -4,7 +4,8 @@
 //! - [`device`]: what a firmware says of itself (its board, its product, its Matter vendor and
 //!   product IDs), in its ELF and first thing on every connection to the update and capture
 //!   services.
-//! - [`update`]: a signed firmware image, sent to the update service.
+//! - [`update`]: a signed firmware image, sent to the update service, compressed, whole or as a
+//!   delta against the image the device runs.
 //! - [`capture`]: the records of the bus capture service, and the queue that holds them on the
 //!   device.
 //! - [`commissioning`]: the record of the device's own pairing code, in its FACTORY partition.
@@ -26,4 +27,6 @@ pub mod update;
 /// - 1: the first.
 /// - 2: the descriptor has the [`device::Product`] key; the update service sends the capacity of
 ///   the update slot after it.
-pub const VERSION: u16 = 2;
+/// - 3: the update service sends what the device runs ([`update::Running`]) after the capacity,
+///   and takes the image compressed, whole or as a delta against that ([`update::Header`]).
+pub const VERSION: u16 = 3;

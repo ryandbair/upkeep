@@ -22,16 +22,16 @@ use rs_matter_embassy::stack::net::{NativeTask, NetStack};
 
 use crate::logger;
 use crate::net::{Enet, Tcp};
-use crate::update::{self, Chunk, Slots, Updater};
+use crate::update::{self, Slots, Updater, Work};
 
 /// The socket buffers, kept out of the futures (which live in the bump arena of the stack).
-/// OpenThread has its own.
+/// OpenThread has its own. And what receiving an update works in.
 struct Buffers {
     log_rx: [u8; 64],
     log_tx: [u8; 2048],
     update_rx: [u8; update::CHUNK],
     update_tx: [u8; 64],
-    chunk: Chunk,
+    update: Work,
     #[cfg(feature = "capture")]
     capture_rx: [u8; 64],
     #[cfg(feature = "capture")]
@@ -44,7 +44,7 @@ static BUFFERS: Mutex<CriticalSectionRawMutex, Buffers> = Mutex::new(Buffers {
     log_tx: [0; 2048],
     update_rx: [0; update::CHUNK],
     update_tx: [0; 64],
-    chunk: Chunk([0; update::CHUNK]),
+    update: Work::new(),
     #[cfg(feature = "capture")]
     capture_rx: [0; 64],
     #[cfg(feature = "capture")]
@@ -86,7 +86,7 @@ async fn serve<T: Tcp, S: Slots>(tcp: &T, updater: &Updater<S>, announce: impl F
         log_tx,
         update_rx,
         update_tx,
-        chunk,
+        update,
         #[cfg(feature = "capture")]
         capture_rx,
         #[cfg(feature = "capture")]
@@ -101,7 +101,7 @@ async fn serve<T: Tcp, S: Slots>(tcp: &T, updater: &Updater<S>, announce: impl F
     join4(
         announce,
         logger::serve(tcp, log_rx, log_tx),
-        updater.serve(tcp, update_rx, update_tx, chunk),
+        updater.serve(tcp, update_rx, update_tx, update),
         capture,
     )
     .await;

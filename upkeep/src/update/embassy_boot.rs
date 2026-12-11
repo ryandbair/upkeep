@@ -3,7 +3,8 @@
 //! confirm itself.
 //!
 //! The partitions come from the linker script (`__bootloader_dfu_start` etc., which embassy-boot
-//! reads, and `__bootloader_active_start`/`_end`).
+//! reads, and `__bootloader_active_start`/`_end`); the length of the running image from upkeep's
+//! `memory.x` (`__upkeep_image_len`: the end of what the linker put in ACTIVE).
 
 use ::embassy_boot::{
     AlignedBuffer, FirmwareUpdater, FirmwareUpdaterConfig, FirmwareUpdaterError, State,
@@ -12,9 +13,9 @@ use defmt::error;
 use embassy_embedded_hal::flash::partition::Partition;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embedded_storage_async::nor_flash::NorFlash;
+use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 
-use super::{Boot, SlotError, Slots};
+use super::{Boot, RunningImage, SlotError, Slots};
 
 /// The DFU partition of embassy-boot in a `flash`, which the firmware shares with its other
 /// users (the Matter store, say).
@@ -39,16 +40,47 @@ impl<F: NorFlash> EmbassyBoot<F> {
     }
 }
 
+/// The ACTIVE partition: its offsets in the flash.
+fn active() -> (usize, usize) {
+    unsafe extern "C" {
+        static __bootloader_active_start: u32;
+        static __bootloader_active_end: u32;
+    }
+    // The addresses of these symbols are the values
+    (
+        (&raw const __bootloader_active_start) as usize,
+        (&raw const __bootloader_active_end) as usize,
+    )
+}
+
 impl<F: NorFlash> Slots for EmbassyBoot<F> {
     /// An image of the ACTIVE partition (DFU is one page larger, for the swap).
     async fn capacity(&mut self) -> usize {
+        let (start, end) = active();
+        end - start
+    }
+
+    /// From the start of ACTIVE to the end of what the linker put there; the updater hashes it
+    /// for its ID.
+    async fn running(&mut self) -> Option<RunningImage> {
         unsafe extern "C" {
-            static __bootloader_active_start: u32;
-            static __bootloader_active_end: u32;
+            static __upkeep_image_len: u32;
         }
-        // The addresses of these symbols are the values
-        (&raw const __bootloader_active_end) as usize
-            - (&raw const __bootloader_active_start) as usize
+        Some(RunningImage {
+            len: (&raw const __upkeep_image_len) as usize,
+            id: None,
+        })
+    }
+
+    async fn read_running(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), SlotError> {
+        let (start, end) = active();
+        Partition::new(self.flash, start as u32, (end - start) as u32)
+            .read(offset as u32, buf)
+            .await
+            .map_err(|_| {
+                error!("update: cannot read the running firmware");
+                SlotError
+            })
     }
 
     async fn boot(&mut self) -> Boot {

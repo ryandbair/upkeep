@@ -5,7 +5,8 @@
 //!   public key in; the private key stays here.
 //! - `provision`: give a device its own Matter pairing code, and save its QR code: over a debug
 //!   probe with probe-rs, or over the USB serial with espflash, as its board wants.
-//! - `update`: sign a firmware build, and send it to the device, which swaps it in.
+//! - `update`: sign a firmware build, and send it to the device, which swaps it in: compressed,
+//!   whole or as a delta from the image the device runs.
 //! - `log`: stream the log of the device, decoded with the firmware build that runs on it.
 //! - `capture`: watch the device's buses.
 //! - `pins`: give a firmware's workspace the dependency revisions and patches of upkeep.
@@ -20,25 +21,24 @@ mod firmware;
 mod pairing;
 mod pins;
 mod provision;
+mod update;
 
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use defmt_decoder::{DecodeError, Locations, Table};
-use ed25519_dalek::{Signer, SigningKey};
-use sha2::{Digest, Sha512};
+use ed25519_dalek::SigningKey;
 use socket2::{SockRef, TcpKeepalive};
 use upkeep_wire::capture::{self, CanEvent, CanId, Event, SerialEvent, Subscription};
 use upkeep_wire::device::{self, Descriptor};
-use upkeep_wire::{log as log_wire, update as update_wire};
+use upkeep_wire::log as log_wire;
 
-use crate::boards::Scheme;
 use crate::firmware::Firmware;
 
 /// The ELF of the firmware: `--elf`, or this variable.
@@ -81,6 +81,9 @@ enum Command {
     /// Sign a firmware build and send it to the device. It must be a build of the same product
     /// (its product key), for the same board, as the firmware the device runs, and fit the
     /// device's update slot.
+    ///
+    /// It goes compressed: as a delta from the image the device runs, when this tool has that
+    /// image (it keeps every image it sends) and the delta is smaller; else whole.
     Update {
         /// The device: IP address, or host name (`<MAC>.local`, from its log)
         host: String,
@@ -94,6 +97,17 @@ enum Command {
         /// key
         #[arg(long)]
         force: bool,
+        /// Send the whole image, not a delta
+        #[arg(long, conflicts_with = "base")]
+        full: bool,
+        /// The build (ELF) the device runs, for a delta from it, if this tool did not send it (it
+        /// was flashed by wire)
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// Where the images this tool sent are kept, which deltas start from [default:
+        /// upkeep/images in the user's data directory, ~/.local/share]
+        #[arg(long, env = "UPKEEP_IMAGES")]
+        images: Option<PathBuf>,
     },
     /// Stream the log of the device; reconnects across restarts (Ctrl-C to stop)
     Log {
@@ -155,7 +169,20 @@ fn main() -> Result<()> {
             elf,
             keys,
             force,
-        } => update(&host, &Firmware::read(&elf)?, &keys, force),
+            full,
+            base,
+            images,
+        } => update::update(
+            &host,
+            update::Options {
+                firmware: Firmware::read(&elf)?,
+                keys,
+                force,
+                full,
+                base,
+                images,
+            },
+        ),
         Command::Log { host, elf } => log(&host, &elf),
         Command::Capture {
             host,
@@ -211,110 +238,6 @@ fn write_private(path: &Path, seed: &[u8; 32]) -> Result<()> {
 #[cfg(not(unix))]
 fn write_private(path: &Path, seed: &[u8; 32]) -> Result<()> {
     Ok(fs::write(path, seed)?)
-}
-
-/// From what share of the device's update slot (%) an update says the slot is nearly full.
-const NEARLY_FULL: usize = 90;
-
-fn update(host: &str, firmware: &Firmware, keys: &Path, force: bool) -> Result<()> {
-    let key_path = keys.join("update.key");
-    let seed: [u8; 32] = fs::read(&key_path)
-        .with_context(|| format!("reading {}", key_path.display()))?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{} is not a key", key_path.display()))?;
-
-    let (mut device, running) =
-        connect_service(host, update_wire::PORT).map_err(Unreachable::into_error)?;
-    ensure!(
-        running.board == firmware.descriptor.board,
-        "{host} is a {}, and {} a build for the {}",
-        firmware::board(&running)?.name,
-        firmware.path.display(),
-        firmware.spec.name
-    );
-    check_product(host, &running, firmware, force)?;
-    // How large an image the device takes (it says from version 2 on)
-    let capacity = if running.version >= 2 {
-        let mut bytes = [0; update_wire::CAPACITY_LEN];
-        device.set_read_timeout(Some(Duration::from_secs(10)))?;
-        device
-            .read_exact(&mut bytes)
-            .context("the device did not say how large its update slot is")?;
-        Some(u32::from_le_bytes(bytes) as usize)
-    } else {
-        None
-    };
-
-    let image = firmware.image()?;
-    let digest = Sha512::digest(&image);
-    let signature = SigningKey::from_bytes(&seed).sign(&digest);
-    let kib = |bytes: usize| bytes.div_ceil(1024);
-    let digest = hex(&digest[..8]);
-    match capacity {
-        Some(capacity) => {
-            ensure!(
-                image.len() <= capacity,
-                "the image ({} KiB) does not fit the update slot of {host} ({} KiB): the \
-                 firmware must shrink",
-                kib(image.len()),
-                kib(capacity)
-            );
-            let share = image.len() * 100 / capacity;
-            println!(
-                "Image: {} KiB, {share} % of the {} KiB update slot, SHA-512 {digest}…",
-                kib(image.len()),
-                kib(capacity)
-            );
-            if share >= NEARLY_FULL {
-                eprintln!(
-                    "Warning: the update slot is nearly full: {} KiB left for the firmware to \
-                     grow. Make it smaller, or plan a larger slot (a new partition layout, \
-                     installed by wire).",
-                    (capacity - image.len()) / 1024
-                );
-            }
-        }
-        None => println!("Image: {} KiB, SHA-512 {digest}…", kib(image.len())),
-    }
-
-    let header = update_wire::Header {
-        len: image.len().try_into().context("the image is too large")?,
-        signature: signature.to_bytes(),
-    };
-    device.write_all(&header.encode())?;
-    for (i, chunk) in image.chunks(4096).enumerate() {
-        device.write_all(chunk)?;
-        let sent = (i * 4096 + chunk.len()) * 100 / image.len();
-        print!("\rSending: {sent:3} %");
-        std::io::stdout().flush()?;
-    }
-    println!();
-
-    // The device checks the signature over the whole image (a few seconds) before it answers
-    println!("Checking…");
-    device.set_read_timeout(Some(Duration::from_secs(60)))?;
-    let mut reply = String::new();
-    BufReader::new(&device)
-        .read_line(&mut reply)
-        .context("no answer from the device")?;
-    let reply = reply.trim_end();
-    if reply != "OK" {
-        bail!("the device refused the update: {reply}");
-    }
-
-    match firmware.spec.scheme {
-        Scheme::EmbassyBoot { .. } => println!(
-            "Done. The device restarts, its bootloader swaps the new firmware in (about a minute), \
-             and the new firmware confirms itself once it is back on the network; if it does not, \
-             the bootloader rolls back. `upkeep log {host}` shows it."
-        ),
-        Scheme::EspIdf { .. } => println!(
-            "Done. The device restarts into the new firmware, in its other OTA slot, which \
-             confirms itself once it is back on the network; if it does not, the device goes back \
-             to the previous one. `upkeep log {host}` shows it."
-        ),
-    }
-    Ok(())
 }
 
 fn log(host: &str, elf: &Path) -> Result<()> {

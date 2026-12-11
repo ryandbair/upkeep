@@ -7,3 +7,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
+# The payload of updates is raw deflate: its decoder, without allocating
+miniz_oxide = { version = "0.9", default-features = false }
+
+[dev-dependencies]
+# What the host tool makes payloads with
+bsdiff = "0.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

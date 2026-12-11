@@ -20,6 +20,9 @@ ed25519-dalek = "2"
 getrandom = "0.3"
 object = { version = "0.36", default-features = false, features = ["read", "elf", "std"] }
 sha2 = "0.10"
+# Updates: deltas, and the deflate the device decodes
+bsdiff = "0.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 serde_json = "1"
 toml_edit = "0.25"
 socket2 = { version = "0.6", features = ["all"] }
